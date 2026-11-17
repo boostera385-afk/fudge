@@ -987,7 +987,22 @@ const SheetsService = (() => {
       // an empty row is searched for first and the buffer is only topped up once
       // nothing is waiting. The sort is stable, so the Structure row order still
       // decides priority inside each group.
-      const ordered = [...deficits.values()].sort((a, b) => Number(b.unfilled > 0) - Number(a.unfilled > 0));
+      //
+      // Inside the empty-row group the keyword searched least recently goes first.
+      // With fewer tabs than keywords, Structure order alone let the first keywords
+      // that kept coming up short take a tab on every pass, so later rows (those
+      // far down the Structure tab) were never reached and sat on "Waiting for
+      // reviews". Search Progress already records when each keyword was last worked.
+      const lastSearchedAt = new Map();
+      progressRows.forEach((row) => {
+        const keyword = Fudge.normalize(row[1]);
+        const at = Date.parse(clean(row[8])) || 0;
+        if (keyword && at > (lastSearchedAt.get(keyword) || 0)) lastSearchedAt.set(keyword, at);
+      });
+      const searchedAt = (deficit) => lastSearchedAt.get(Fudge.normalize(deficit.service)) || 0;
+      const ordered = [...deficits.values()].sort((a, b) =>
+        (Number(b.unfilled > 0) - Number(a.unfilled > 0))
+        || (a.unfilled > 0 && b.unfilled > 0 ? searchedAt(a) - searchedAt(b) : 0));
       // A fresh retry of an exhausted no-city keyword must not look behind its own
       // old checkpoint (page 4, every business visited) or writeProgress's
       // no-regression rule would silently drop the restart's own checkpoint

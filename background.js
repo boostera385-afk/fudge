@@ -572,7 +572,20 @@ async function catchUpDriveUploads() {
       await setLocal({ driveUploadError: "" });
       return;
     }
-    await SheetsService.saveReviews(pending.slice(0, 20));
+    // Always taking the first 20 let a few permanently failing reviews (expired
+    // Google photo URLs, say) hold the front of the queue forever, so every review
+    // behind them never reached Drive and its picture row waited indefinitely.
+    // Least-recently-attempted goes first, so a failing batch rotates to the back.
+    const { driveUploadAttemptAt = {} } = await getLocal({ driveUploadAttemptAt: {} });
+    const batch = [...pending]
+      .sort((a, b) => (Number(driveUploadAttemptAt[a.id]) || 0) - (Number(driveUploadAttemptAt[b.id]) || 0))
+      .slice(0, 20);
+    const stamp = Date.now();
+    const pendingIds = new Set(pending.map((review) => review.id));
+    const attempts = Object.fromEntries(Object.entries(driveUploadAttemptAt).filter(([id]) => pendingIds.has(id)));
+    batch.forEach((review) => { attempts[review.id] = stamp; });
+    await setLocal({ driveUploadAttemptAt: attempts });
+    await SheetsService.saveReviews(batch);
     await setLocal({ driveUploadError: "" });
   } catch (error) {
     await setLocal({ driveUploadError: error.message || String(error) });
