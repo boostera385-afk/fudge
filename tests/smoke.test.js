@@ -305,7 +305,7 @@ function connectorStub({ structureRows = [], reviewRows = [], progressRows = [],
   };
 }
 
-function sheetsContext(store, fetchImpl) {
+function sheetsContext(store, fetchImpl, overrides = {}) {
   const context = {
     chrome: { storage: { local: store.local }, runtime: { lastError: null } },
     crypto: webcrypto,
@@ -317,7 +317,8 @@ function sheetsContext(store, fetchImpl) {
     AbortController,
     setTimeout,
     clearTimeout,
-    fetch: fetchImpl
+    fetch: fetchImpl,
+    ...overrides
   };
   vm.createContext(context);
   vm.runInContext(`${fs.readFileSync(path.join(root, "shared.js"), "utf8")}
@@ -1853,7 +1854,9 @@ async function testTwoPlacesTabsRunInParallel() {
     crypto: webcrypto,
     TextEncoder,
     // The stagger between tabs is real but not worth waiting for in a test.
-    setTimeout: (fn, ms) => setTimeout(fn, Math.min(Number(ms) || 0, 1)),
+    // Deadlines (30 s and up) never fire here; they guard against hangs, not timing.
+    setTimeout: (fn, ms) => Number(ms) >= 30_000 ? 0 : setTimeout(fn, Math.min(Number(ms) || 0, 1)),
+    clearTimeout,
     Fudge: { normalize: (value = "") => String(value).toLowerCase() },
     SheetsService: {
       sync: async () => ({ ok: true, nextJobs: queued, nextJob: queued[0] }),
@@ -3243,7 +3246,8 @@ function backgroundContext(store, { queued = [], tabs = [], sync = null, onSendM
     URL,
     crypto: webcrypto,
     TextEncoder,
-    setTimeout: (fn, ms) => setTimeout(fn, Math.min(Number(ms) || 0, 1)),
+    // Deadlines (30 s and up) never fire here; they guard against hangs, not timing.
+    setTimeout: (fn, ms) => Number(ms) >= 30_000 ? 0 : setTimeout(fn, Math.min(Number(ms) || 0, 1)),
     clearTimeout,
     Fudge: { normalize: (value = "") => String(value).toLowerCase() },
     SheetsService: {
@@ -4430,15 +4434,86 @@ async function testDifferentSheetDropsPreviousCaches() {
 // background listener: every message failed with "Could not establish connection.
 // Receiving end does not exist" in the console while the panel kept painting the
 // last healthy picture and every button — Change sheet included — did nothing.
+// After the photo grace the scanner counts text-only reviews toward a picture row's
+// target and stops searching. The fill has to accept them too, or the row waits
+// forever while the same keyword is scanned on every pass.
+async function testPictureRowTakesTextOnlyReviewAfterGrace() {
+  const longAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const textOnly = ["text-1", "fp-text-1", "Garage doors", "General garage door repair", "", "Door Pros", "place-1",
+    "They fixed our garage door spring the same day.", "Without Picture", "No picture found", "", "Unused"];
+  const waitedRow = ["REQ-2", "", "Garage Door Repair", "", "", "", "", "Waiting for reviews", "", "", longAgo];
+  const freshRow = ["REQ-3", "", "Garage Door Repair", "", "", "", "", "", "", "", ""];
+
+  const waited = await runSheetsSync({ structureRows: [waitedRow], reviewRows: [textOnly] });
+  const filled = waited.valueUpdates.find((update) => update.range === "Structure!A2:K2");
+  assert.ok(filled, "a picture row past its grace takes the text-only review");
+  assert.equal(filled.values[0][8], "text-1");
+  assert.equal(filled.values[0][7], "Filled – no photo", "the missing photo is named in Status for QC");
+  assert.equal(filled.values[0][6], "QC needed");
+  assert.equal(filled.values[0][5], "", "no picture link is invented");
+
+  const fresh = await runSheetsSync({ structureRows: [freshRow], reviewRows: [textOnly] });
+  const waiting = fresh.valueUpdates.find((update) => update.range === "Structure!A2:K2");
+  assert.equal(waiting?.values[0][7], "Waiting for reviews", "a row that has only just started waiting still holds out for a photo");
+  assert.equal(waiting.values[0][8], "");
+  assert.deepEqual(JSON.parse(JSON.stringify(fresh.result.waiting)),
+    [{ service: "Garage Door Repair", mode: "photo", rows: 1, withPhotos: 0, withoutPhotos: 1 }],
+    "the sync reports why the row is waiting");
+}
+
+// A connector request that never settles used to hold the sync queue for good, so
+// every later check waited behind it and the panel said "Sheet check stalled".
+async function testHungSyncIsAbandoned() {
+  const store = storage({
+    appsScriptUrl: EXEC_URL,
+    appsScriptSecret: SECRET,
+    sheetsDatabase: { spreadsheetId: "sheet-1", connector: "apps-script" },
+    sheetsAutomation: true
+  });
+  let hang = true;
+  const calls = [];
+  const answer = connectorStub({ structureRows: [], reviewRows: [], calls });
+  // Long deadlines fire at once; short ones keep their real timing.
+  const context = sheetsContext(store, (url, options) => hang ? new Promise(() => {}) : answer(url, options),
+    { setTimeout: (fn, ms) => setTimeout(fn, ms >= 60_000 ? 0 : ms) });
+  // Rejected as transient, which the worker reports as a retry, not a failure.
+  await assert.rejects(context.__SheetsService.sync({ force: true }), (error) => error.transient === true && /took too long/i.test(error.message));
+  hang = false;
+  const next = await context.__SheetsService.sync({ force: true });
+  assert.equal(next.ok, true, "the next check runs instead of queueing behind the hung one");
+  assert.ok(next.syncedAt, "and it completes");
+}
+
+function testAutomationQueueCannotWedge() {
+  const worker = fs.readFileSync(path.join(root, "background.js"), "utf8");
+  assert.match(worker, /AUTOMATION_PASS_DEADLINE_MS/, "a pass that never finishes is abandoned");
+  assert.match(worker, /Promise\.race\(\[automationPass\(/, "the queue races each pass against its deadline");
+  assert.doesNotMatch(worker, /await chrome\.tabs\.sendMessage\(/, "every tab message has a deadline");
+  assert.match(worker, /delete status\.stage/, "a finished pass never leaves \"Checking Sheet requirements…\" behind");
+}
+
 // The panel must name the dead worker and how to recover, not impersonate health.
 function testDeadSidePanelNamesTheDeadWorker() {
   const panel = fs.readFileSync(path.join(root, "sidepanel.js"), "utf8");
-  assert.match(panel, /const send = \(message\) => chrome\.runtime\.sendMessage\(message\)/, "panel messages need one wrapper that can spot a dead worker");
+  assert.match(panel, /async function send\(message\)/, "panel messages need one wrapper that can spot a dead worker");
   assert.match(panel, /receiving end does not exist/i, "the dead-worker signature must be recognised");
   assert.match(panel, /reportWorkerDead/, "a dead worker must be reported, not swallowed");
   assert.match(panel, /if \(workerDead\) return;/, "stale health must not be painted over the reload instruction");
   const directCalls = (panel.match(/chrome\.runtime\.sendMessage/g) || []).length;
   assert.equal(directCalls, 1, `every panel message must go through the send wrapper, found ${directCalls} direct calls`);
+  // A worker that is only restarting must not be called dead, and a dead one must heal.
+  assert.match(panel, /RETRY_DELAYS_MS/, "an unreachable worker is retried before it is reported");
+  assert.match(panel, /startHeartbeat\(\)/, "a dead worker is probed until it answers again");
+  assert.match(panel, /function markWorkerAlive\(\)[\s\S]*?render\(\)/, "recovery repaints the panel");
+  // "Message port closed" means the worker was reached; it must not trip the dead banner.
+  const classify = panel.match(/function classifyMessagingError[\s\S]*?\n}/)[0];
+  assert.match(classify, /message port closed[^\n]*"no-reply"/i, "a closed port is not a dead worker");
+  const worker = fs.readFileSync(path.join(root, "background.js"), "utf8");
+  assert.match(worker, /message\?\.type === "PING"[\s\S]*?sendResponse\(\{ ok: true/, "the worker answers the panel's health probe");
+  for (const type of ["OPEN_DASHBOARD", "OPEN_SHEETS_SETUP"]) {
+    const branch = worker.slice(worker.indexOf(`"${type}"`), worker.indexOf(`"${type}"`) + 400);
+    assert.match(branch, /sendResponse\(/, `${type} must answer, or the panel sees a closed port`);
+  }
 }
 
 (async () => {
@@ -4588,7 +4663,10 @@ function testDeadSidePanelNamesTheDeadWorker() {
     ["Structure batch limit keeps waiting copy", testStructureBatchLimitNeverClearsWaitingRows],
     ["Sheet-only queue fills and replaces", testSheetOnlyQueueFillsAndReplaces],
     ["keyword does not claim other-trade reviews", testKeywordDoesNotClaimOtherTradeReviews],
-    ["dead side panel names the dead worker", testDeadSidePanelNamesTheDeadWorker]
+    ["dead side panel names the dead worker", testDeadSidePanelNamesTheDeadWorker],
+    ["picture row takes a text-only review after grace", testPictureRowTakesTextOnlyReviewAfterGrace],
+    ["hung sync is abandoned", testHungSyncIsAbandoned],
+    ["automation queue cannot wedge", testAutomationQueueCannotWedge]
   ];
   let failed = 0;
   for (const [name, run] of tests) {

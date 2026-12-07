@@ -41,6 +41,17 @@ const escapeHtml = (value = "") => value.replace(/[&<>'"]/g, (char) => ({ "&": "
 const icon = (name, extra = "") => `<svg class="icon icon--sm ${extra}"><use href="#i-${name}" /></svg>`;
 const setLabel = (button, text) => { (button.querySelector("[data-label]") || button).textContent = text; };
 const openDashboard = () => send({ type: "OPEN_DASHBOARD" });
+// The keyword with the most empty Structure rows, and what the library holds for
+// it, so a long wait says whether photo reviews or any reviews are missing.
+const waitingNote = (waiting) => {
+  const top = Array.isArray(waiting) ? waiting[0] : null;
+  if (!top) return "";
+  const rows = `${top.rows} row${top.rows === 1 ? "" : "s"}`;
+  const have = top.mode === "photo"
+    ? `${top.withPhotos} unused with photos, ${top.withoutPhotos} without`
+    : `${top.withoutPhotos} unused without photos`;
+  return ` · Waiting: ${top.service} (${rows}) — ${have}.`;
+};
 // Mirrors the one switch in background.js. Only the Start and Stop buttons change
 // it, so the panel and the service worker can never disagree about whether Fudge
 // is collecting.
@@ -57,25 +68,102 @@ function showToast(message, variant = "info") {
   toastTimer = setTimeout(() => elements.toast.classList.remove("show"), 4200);
 }
 
-/* The background service worker can be gone while this panel stays open — the
-   extension was reloaded or updated, or its worker failed to start. Every message
-   then fails with "Could not establish connection. Receiving end does not exist",
-   visible only in the console, so the panel kept showing the last healthy picture
-   while every button silently did nothing. Detect it once and say how to recover. */
+/* Talking to the background service worker.
+   MV3 workers sleep, restart and get replaced on update, so a failed message is
+   classified before anything is shown:
+   - "invalidated": this panel belongs to an old copy of the extension (it was
+     reloaded or updated). Nothing here can reach the new worker; reloading the
+     panel document attaches it to the new one.
+   - "unreachable": no listener answered ("Receiving end does not exist"). Usually
+     the worker is mid-restart, so it is retried with backoff before the panel says
+     anything, and a heartbeat keeps probing so the panel heals by itself.
+   - "no-reply": the worker was reached but closed the port without answering
+     (it was evicted mid-task). That is not a dead worker; the caller just retries.
+   Only a worker that stays unreachable through every retry is reported dead. */
+const RETRY_DELAYS_MS = [250, 750, 1500];
+const HEARTBEAT_MS = 3000;
+const PANEL_RELOAD_KEY = "fudgePanelReloadedAt";
 let workerDead = false;
-function reportWorkerDead() {
+let heartbeat = null;
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function classifyMessagingError(error) {
+  const text = String(error?.message || error || "");
+  if (!chrome.runtime?.id || /extension context invalidated/i.test(text)) return "invalidated";
+  if (/receiving end does not exist|could not establish connection/i.test(text)) return "unreachable";
+  if (/message port closed|message channel closed|asynchronous response/i.test(text)) return "no-reply";
+  return "other";
+}
+async function rawSend(message) {
+  // sendMessage throws synchronously, not as a rejection, once the context is gone.
+  return chrome.runtime.sendMessage(message);
+}
+
+function reloadPanelOnce() {
+  // An orphaned panel recovers by loading itself again from the new extension.
+  // Guarded so a disabled or broken extension cannot cause a reload loop.
+  let last = 0;
+  try { last = Number(sessionStorage.getItem(PANEL_RELOAD_KEY)) || 0; } catch { /* storage unavailable */ }
+  if (Date.now() - last < 60_000) return false;
+  try { sessionStorage.setItem(PANEL_RELOAD_KEY, String(Date.now())); } catch { /* storage unavailable */ }
+  setTimeout(() => location.reload(), 800);
+  return true;
+}
+
+function reportWorkerDead(kind = "unreachable") {
+  const reloading = kind === "invalidated" && reloadPanelOnce();
   if (!workerDead) {
     workerDead = true;
-    setState("error", { label: "Fudge needs a reload", source: "Fudge's background worker is not answering — the extension was probably just reloaded or updated. Close and reopen this panel; if it stays, press Reload on Fudge at chrome://extensions." });
+    setState("error", reloading
+      ? { label: "Reconnecting", source: "Fudge was just updated. Reconnecting this panel…" }
+      : { label: "Fudge needs a reload", source: "Fudge's background worker is not answering. The panel keeps retrying on its own; if this stays, press Reload on Fudge at chrome://extensions, then reopen this panel." });
+    if (!reloading) showToast("Fudge's background worker is not answering — retrying automatically.", "error");
   }
-  showToast("Fudge's background worker is not answering — close and reopen this panel; reload the extension if it stays.", "error");
+  if (kind !== "invalidated") startHeartbeat();
 }
-// One wrapper for every panel→worker message. A dead worker is reported once and
+
+function markWorkerAlive() {
+  if (!workerDead) return;
+  workerDead = false;
+  stopHeartbeat();
+  showToast("Reconnected to Fudge.");
+  render();
+}
+
+function startHeartbeat() {
+  if (heartbeat) return;
+  heartbeat = setInterval(async () => {
+    try {
+      const pong = await rawSend({ type: "PING" });
+      if (pong?.ok) markWorkerAlive();
+    } catch (error) {
+      if (classifyMessagingError(error) === "invalidated") { stopHeartbeat(); reportWorkerDead("invalidated"); }
+    }
+  }, HEARTBEAT_MS);
+}
+function stopHeartbeat() { clearInterval(heartbeat); heartbeat = null; }
+
+// One wrapper for every panel→worker message. A dead worker is reported and
 // answered with null; any other failure still reaches the caller's own handling.
-const send = (message) => chrome.runtime.sendMessage(message).catch((error) => {
-  if (/receiving end does not exist|could not establish connection|extension context invalidated|message port closed/i.test(String(error?.message || error))) { reportWorkerDead(); return null; }
-  throw error;
-});
+async function send(message) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const response = await rawSend(message);
+      markWorkerAlive();
+      return response;
+    } catch (error) {
+      const kind = classifyMessagingError(error);
+      if (kind === "invalidated") { reportWorkerDead(kind); return null; }
+      if (kind === "no-reply") {
+        markWorkerAlive();
+        throw new Error("Fudge did not finish answering — it may have restarted. Try again.");
+      }
+      if (kind !== "unreachable") throw error;
+      if (attempt >= RETRY_DELAYS_MS.length) { reportWorkerDead(kind); return null; }
+      await wait(RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
 
 /* A single source of truth for the card's appearance.
    state: idle | ready | running | done | error
@@ -280,7 +368,7 @@ async function render() {
   else if (activeJob?.auto) elements.sheetsStatus.textContent = `${activeJob.stage || "Scanning"} · ${activeJob.serviceKeyword || "Google"}${activeJob.city ? ` · ${activeJob.city}` : ""} · page ${activeJob.currentPage || 1} of ${activeJob.pageLimit || 4}.`;
   else if (currentStage) elements.sheetsStatus.textContent = meta.sheetsStatus.stage;
   else if (collecting && meta.sheetsStatus?.stage) elements.sheetsStatus.textContent = "The Sheet check has not finished. Press Sync now to retry.";
-  else if (meta.sheetsStatus?.nextJob) elements.sheetsStatus.textContent = `Next: ${meta.sheetsStatus.nextJob.serviceKeyword} · ${meta.sheetsStatus.nextJob.city}`;
+  else if (meta.sheetsStatus?.nextJob) elements.sheetsStatus.textContent = `Next: ${meta.sheetsStatus.nextJob.serviceKeyword} · ${meta.sheetsStatus.nextJob.city}${waitingNote(meta.sheetsStatus.waiting)}`;
   else if (meta.sheetsStatus?.pausedEverywhere?.length) elements.sheetsStatus.textContent = `Not collecting while paused on the Services tab: ${meta.sheetsStatus.pausedEverywhere.join(", ")}. Resume it there to scan again.`;
   else if (meta.sheetsStatus?.exhaustedEverywhere?.length) elements.sheetsStatus.textContent = `Every city is used up for ${meta.sheetsStatus.exhaustedEverywhere.join(", ")}. Add more cities.`;
   else if (meta.sheetsStatus?.syncedAt) elements.sheetsStatus.textContent = "No Structure rows need collection right now. Add a keyword or raise a target to start more work.";

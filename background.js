@@ -361,10 +361,20 @@ const onLivePlacesTab = async (job) => {
 // Three blind sends 650 ms apart used to miss it, the tab was closed again and the
 // side panel blamed the Sheet. Ask the page until it answers instead. Every call
 // here is a Chrome API call, which also keeps the service worker alive.
+// A tab message whose page never replies leaves its promise pending forever, and
+// with it the whole automation queue. Every one of them gets a deadline.
+const sendToTab = (tabId, message, timeout) => {
+  let timer;
+  return Promise.race([
+    chrome.tabs.sendMessage(tabId, message),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeout); })
+  ]).finally(() => clearTimeout(timer));
+};
+
 const waitForContentScript = async (tabId, timeout = 25000) => {
   const started = Date.now();
   while (Date.now() - started < timeout) {
-    const pong = await chrome.tabs.sendMessage(tabId, { type: "FUDGE_PING" }).catch(() => null);
+    const pong = await sendToTab(tabId, { type: "FUDGE_PING" }, 3000).catch(() => null);
     if (pong?.ok) return true;
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) throw new Error("The Fudge runner tab was closed before the scan could start.");
@@ -420,7 +430,7 @@ async function startAutomaticJobUnlocked(spec, { activate = false, pageLimit = 4
     };
     let result;
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      result = await chrome.tabs.sendMessage(tab.id, { type: "FUDGE_START_SCAN", options }).catch(() => null);
+      result = await sendToTab(tab.id, { type: "FUDGE_START_SCAN", options }, 30000).catch(() => null);
       if (result?.ok) {
         await clearPendingRunnerTab(tab.id);
         return result.job;
@@ -458,14 +468,38 @@ function scheduleReviewSync() {
 // A scheduled pass may be dropped when another run already owns the work. A run a
 // person asked for never may: it waits its turn and then really runs, because
 // answering "nothing is waiting" to a button press is how Fudge looked broken.
+// Passes run one at a time. One that never finished used to hold the queue for
+// good: every alarm was skipped as "already running", Sync now waited behind it,
+// no tab opened and the panel sat on "Sheet check stalled". Past this deadline a
+// pass is abandoned and the queue moves on. It covers a full sync (5 minutes at
+// most) plus opening the Google tabs.
+const AUTOMATION_PASS_DEADLINE_MS = 9 * 60 * 1000;
+let automationGeneration = 0;
+
 function runSheetsAutomation(options = {}) {
   if (automationBusy && options.scheduled) return Promise.resolve({ ok: true, skipped: "automation already running" });
-  const run = automationChain.catch(() => {}).then(() => automationPass(options));
+  const run = automationChain.catch(() => {}).then(() => {
+    const generation = ++automationGeneration;
+    let timer;
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(async () => {
+        if (generation !== automationGeneration) return resolve({ ok: true, skipped: "superseded" });
+        automationBusy = false;
+        const notice = "The last Sheet check took too long and was abandoned. Fudge will try again on its own.";
+        const { sheetsStatus: previous = null } = await getLocal({ sheetsStatus: null });
+        const status = { ...(previous && previous.ok !== false ? previous : {}), error: undefined, ok: true, retrying: true, notice, noticeAt: new Date().toISOString() };
+        delete status.stage;
+        await setLocal({ sheetsStatus: status }).catch(() => {});
+        resolve(status);
+      }, AUTOMATION_PASS_DEADLINE_MS);
+    });
+    return Promise.race([automationPass(options, generation), deadline]).finally(() => clearTimeout(timer));
+  });
   automationChain = run.catch(() => {});
   return run;
 }
 
-async function automationPass({ force = false, interactive = false, activate = false, pageLimit = null, startJobs = true } = {}) {
+async function automationPass({ force = false, interactive = false, activate = false, pageLimit = null, startJobs = true } = {}, generation = automationGeneration) {
   automationBusy = true;
   try {
     // Anything left over from a run the worker did not survive goes first.
@@ -545,10 +579,15 @@ async function automationPass({ force = false, interactive = false, activate = f
     const status = transient
       ? { ...(previous && previous.ok !== false ? previous : {}), error: undefined, ok: true, retrying: true, notice: error.message, noticeAt: new Date().toISOString() }
       : { ok: false, error: error.message, updatedAt: new Date().toISOString() };
+    // The pass is over, so "Checking Sheet requirements…" is no longer true. Left
+    // in place it later read as a stalled check.
+    delete status.stage;
     await setLocal({ sheetsStatus: status });
     return status;
   } finally {
-    automationBusy = false;
+    // An abandoned pass that finishes late must not clear the flag of the pass
+    // that replaced it.
+    if (generation === automationGeneration) automationBusy = false;
     if (reviewSyncPending) scheduleReviewSync();
   }
 }
@@ -626,13 +665,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
-  if (message?.type === "OPEN_DASHBOARD") {
-    chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html") });
+  // Health probe for the side panel. Answered synchronously, so it proves the
+  // worker is up and its listener registered without touching storage or the Sheet.
+  if (message?.type === "PING") {
+    sendResponse({ ok: true, at: Date.now() });
     return;
   }
+  // Every panel message gets an answer. A listener that returns without replying
+  // makes Chrome reject the sender with "message port closed", which the panel
+  // used to mistake for a dead worker.
+  if (message?.type === "OPEN_DASHBOARD") {
+    chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html") })
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (message?.type === "OPEN_DRIVE_SETUP" || message?.type === "OPEN_SHEETS_SETUP") {
-    chrome.tabs.create({ url: chrome.runtime.getURL("drive-setup.html") });
-    return;
+    chrome.tabs.create({ url: chrome.runtime.getURL("drive-setup.html") })
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
   }
   if (message?.type === "REWRITE_REVIEW") {
     SheetsService.rewriteReview(message.review || {}, message.phone || "", message.names || "")

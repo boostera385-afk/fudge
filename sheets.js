@@ -33,6 +33,14 @@ const SheetsService = (() => {
   // "never searched again", forever, even though Google keeps adding businesses
   // and reviews over time. Retry it periodically instead of leaving it dead.
   const NO_CITY_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+  // Syncs run one at a time, so one that never finishes holds up every later one.
+  // Past this it is abandoned and the next one may run.
+  const SYNC_DEADLINE_MS = 5 * 60 * 1000;
+  // Matches the scanner's photo grace (content.js PHOTO_GRACE_MS). A picture row
+  // that has waited this long without a usable photo review may take a text-only
+  // one, flagged for QC — the scanner has been accepting those for it since then.
+  const PHOTO_GRACE_MS = 5 * 60 * 1000;
+  const NO_PHOTO_STATUS = "Filled – no photo";
   const softError = (message) => {
     const error = new Error(message);
     error.transient = true;
@@ -113,8 +121,19 @@ const SheetsService = (() => {
         signal: abort.signal
       });
     } catch (error) {
+      clearTimeout(deadline);
       if (abort.signal.aborted) throw softError("The Fudge connector did not answer in time. It is usually busy rephrasing; Fudge will try again on its own.");
       // No network, or Chrome cancelled the request. Nothing for anyone to fix.
+      throw softError(`The Fudge connector could not be reached just now (${error.message}). Fudge will try again on its own.`);
+    }
+    // The deadline also covers reading the body. Clearing it as soon as the headers
+    // arrived let a reply that never finished streaming hang the sync forever, and
+    // every later Sheet check queued up behind it ("Sheet check stalled").
+    let raw;
+    try {
+      if (response.ok) raw = await response.text();
+    } catch (error) {
+      if (abort.signal.aborted) throw softError("The Fudge connector did not answer in time. It is usually busy rephrasing; Fudge will try again on its own.");
       throw softError(`The Fudge connector could not be reached just now (${error.message}). Fudge will try again on its own.`);
     } finally {
       clearTimeout(deadline);
@@ -132,7 +151,6 @@ const SheetsService = (() => {
       }
       throw new Error(`The Fudge connector could not be reached (${response.status}).`);
     }
-    const raw = await response.text();
     let result = null;
     try { result = JSON.parse(raw); } catch (_error) {}
     // Read the version even from a refusal. A connector that is too old to answer
@@ -455,7 +473,16 @@ const SheetsService = (() => {
   // when nothing had been read, and the Start button reported the wrong reason.
   function sync(options = {}) {
     if (syncing && options.scheduled) return Promise.resolve({ ok: true, skipped: "sync already running" });
-    const run = syncChain.catch(() => {}).then(() => syncPass(options));
+    const run = syncChain.catch(() => {}).then(() => {
+      let timer;
+      const deadline = new Promise((_resolve, reject) => {
+        timer = setTimeout(() => {
+          syncing = false;
+          reject(softError("The Sheet check took too long and was abandoned. Fudge will try again on its own."));
+        }, SYNC_DEADLINE_MS);
+      });
+      return Promise.race([syncPass(options), deadline]).finally(() => clearTimeout(timer));
+    });
     syncChain = run.catch(() => {});
     return run;
   }
@@ -796,16 +823,34 @@ const SheetsService = (() => {
         if (clean(state.row[5]) !== links) state.row[5] = links;
       });
       const unfilled = structureState.filter((state) => !state.row[8] && !state.row[4]);
+      // Updated At is stamped only when Status changes, so on a row already
+      // waiting it says how long it has been waiting.
+      const photoGraceOver = (requirement) => {
+        if (!/^waiting for reviews/i.test(clean(requirement.original[7]))) return false;
+        const since = Date.parse(clean(requirement.original[10]));
+        return !Number.isFinite(since) || Date.now() - since > PHOTO_GRACE_MS;
+      };
       unfilled.forEach((requirement) => {
         const usable = (item) => itemMatches(item, requirement) && !inventoryIdentityKeys(item).some((key) => claimedReviewKeys.has(key));
         // A picture row is filled only from a review whose pictures are in Drive,
         // so the cell never receives a Google link. Until one is, the row waits;
         // the connector copies pending pictures to Drive on its own runs.
-        const candidate = requirement.mode === "photo"
+        let candidate = requirement.mode === "photo"
           ? inventory.find((item) => usable(item) && item.driveLinks.length)
           : inventory.find(usable);
         // Already waiting and still waiting is not a change. Stamping it every
         // minute is what made Updated At churn on rows nobody had touched.
+        // After the photo grace the scanner accepts text-only reviews for a
+        // picture row and counts them toward its target, so it stops searching.
+        // Refusing them here left the row waiting while the same keyword was
+        // scanned again and again. Use one, and say so in Status for QC.
+        let noPhoto = false;
+        if (!candidate && requirement.mode === "photo" && !inventory.some(usable) && photoGraceOver(requirement)) {
+          candidate = inventory.find((item) => item.mode === "without-picture"
+            && itemMatches(item, { ...requirement, mode: "without-picture" })
+            && !inventoryIdentityKeys(item).some((key) => claimedReviewKeys.has(key))) || null;
+          noPhoto = Boolean(candidate);
+        }
         if (!candidate) {
           requirement.row[7] = requirement.mode === "photo" && inventory.some(usable) ? "Waiting for Drive pictures" : "Waiting for reviews";
           return;
@@ -814,11 +859,33 @@ const SheetsService = (() => {
         candidate.status = "used"; candidate.row[11] = "Used"; candidate.row[12] = now(); candidate.row[13] = requirement.requestId;
         requirement.row[4] = candidate.text;
         requirement.row[5] = (candidate.driveLinks.length ? candidate.driveLinks : []).join("\n");
-        requirement.row[6] = "QC needed"; requirement.row[7] = "Filled"; requirement.row[8] = candidate.id; requirement.row[9] = candidate.business; requirement.row[10] = now();
+        requirement.row[6] = "QC needed"; requirement.row[7] = noPhoto ? NO_PHOTO_STATUS : "Filled"; requirement.row[8] = candidate.id; requirement.row[9] = candidate.business; requirement.row[10] = now();
         if (candidate.rowNumber > 1) updates.push({ range: `Reviews!L${candidate.rowNumber}:N${candidate.rowNumber}`, values: [[candidate.row[11], candidate.row[12], candidate.row[13]]] });
         const local = localById.get(candidate.id);
         if (local) { local.usedAt = candidate.row[12]; local.releasedAt = null; local.requestId = requirement.requestId; }
       });
+
+      // Why each still-empty row is waiting, grouped per keyword, for the panel.
+      // The Status cell stays a fixed phrase: the connector rewrites it too, and
+      // two writers disagreeing would churn Updated At on every pass.
+      const waitingGroups = new Map();
+      structureState.filter((state) => !state.row[8] && !state.row[4]).forEach((state) => {
+        const key = `${Fudge.normalize(state.service)}|${state.mode}`;
+        let group = waitingGroups.get(key);
+        if (!group) {
+          const free = (item, mode) => itemMatches(item, { ...state, mode }) && !inventoryIdentityKeys(item).some((k) => claimedReviewKeys.has(k));
+          group = {
+            service: state.service,
+            mode: state.mode,
+            rows: 0,
+            withPhotos: inventory.filter((item) => free(item, "photo")).length,
+            withoutPhotos: inventory.filter((item) => free(item, "without-picture")).length
+          };
+          waitingGroups.set(key, group);
+        }
+        group.rows += 1;
+      });
+      const waiting = [...waitingGroups.values()].sort((a, b) => b.rows - a.rows);
 
       // Only rows that actually changed are written. Writing every row on every
       // sync churned Updated At on untouched rows, and cost a full rewrite of the
@@ -1069,7 +1136,7 @@ const SheetsService = (() => {
       // installed, deleted, or disabled by Google after a run of failures — try
       // once per sync to put them back, then report whatever is still wrong.
       const repairAutomation = Boolean(connectorAutomation && !(connectorAutomation.queueTrigger && connectorAutomation.rephraseTrigger));
-      const status = { ok: true, syncedAt: now(), spreadsheetId, connectorOutdated, serviceCount: activeServiceKeywords.length, newReviews: newRows.length, nextJobs, filled: unfilled.length - structureState.filter((state) => !state.row[8] && !state.row[4]).length, nextJob, cityCount: cities.length, exhaustedEverywhere: [...new Set(exhaustedEverywhere)], pausedEverywhere: [...new Set(pausedEverywhere)], automation: connectorAutomation };
+      const status = { ok: true, syncedAt: now(), spreadsheetId, connectorOutdated, serviceCount: activeServiceKeywords.length, newReviews: newRows.length, nextJobs, filled: unfilled.length - structureState.filter((state) => !state.row[8] && !state.row[4]).length, nextJob, cityCount: cities.length, exhaustedEverywhere: [...new Set(exhaustedEverywhere)], pausedEverywhere: [...new Set(pausedEverywhere)], waiting, automation: connectorAutomation };
       softFailures = 0;
       const sheetKnownReviewContentKeys = [...new Set(inventory.map((item) => Fudge.reviewContentKey(item)).filter(Boolean))];
       await chrome.storage.local.set({ sheetsStatus: status, activeServiceKeywords, serviceRules, sheetKnownReviewIds: [...reviewById.keys()], sheetKnownReviewFingerprints: [...reviewByFingerprint.keys()], sheetKnownReviewContentKeys });
