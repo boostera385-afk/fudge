@@ -506,7 +506,11 @@ const SheetsService = (() => {
           reject(softError("The Sheet check took too long and was abandoned. Fudge will try again on its own."));
         }, SYNC_DEADLINE_MS);
       });
-      return Promise.race([syncPass(options), deadline]).finally(() => clearTimeout(timer));
+      const pass = syncPass(options);
+      // An abandoned pass may still fail later; that must not surface as an
+      // uncaught error on the extension's Errors page.
+      pass.catch(() => {});
+      return Promise.race([pass, deadline]).finally(() => clearTimeout(timer));
     });
     syncChain = run.catch(() => {});
     return run;

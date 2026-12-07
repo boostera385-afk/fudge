@@ -4568,7 +4568,8 @@ async function testMismatchedFilledRowIsReplaced() {
 function testAutomationQueueCannotWedge() {
   const worker = fs.readFileSync(path.join(root, "background.js"), "utf8");
   assert.match(worker, /AUTOMATION_PASS_DEADLINE_MS/, "a pass that never finishes is abandoned");
-  assert.match(worker, /Promise\.race\(\[automationPass\(/, "the queue races each pass against its deadline");
+  assert.match(worker, /Promise\.race\(\[pass, deadline\]\)/, "the queue races each pass against its deadline");
+  assert.match(worker, /sendMessage\(tabId, message\)\.catch\(/, "a tab message that loses its race cannot surface as an uncaught error");
   assert.doesNotMatch(worker, /await chrome\.tabs\.sendMessage\(/, "every tab message has a deadline");
   assert.match(worker, /delete status\.stage/, "a finished pass never leaves \"Checking Sheet requirements…\" behind");
 }

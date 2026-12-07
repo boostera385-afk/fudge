@@ -365,8 +365,10 @@ const onLivePlacesTab = async (job) => {
 // with it the whole automation queue. Every one of them gets a deadline.
 const sendToTab = (tabId, message, timeout) => {
   let timer;
+  // The losing side of a race still settles later; a rejection nobody handles
+  // shows up on the extension's Errors page.
   return Promise.race([
-    chrome.tabs.sendMessage(tabId, message),
+    chrome.tabs.sendMessage(tabId, message).catch(() => null),
     new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeout); })
   ]).finally(() => clearTimeout(timer));
 };
@@ -493,7 +495,9 @@ function runSheetsAutomation(options = {}) {
         resolve(status);
       }, AUTOMATION_PASS_DEADLINE_MS);
     });
-    return Promise.race([automationPass(options, generation), deadline]).finally(() => clearTimeout(timer));
+    const pass = automationPass(options, generation);
+    pass.catch(() => {});
+    return Promise.race([pass, deadline]).finally(() => clearTimeout(timer));
   });
   automationChain = run.catch(() => {});
   return run;
