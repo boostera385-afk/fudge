@@ -4517,6 +4517,28 @@ async function testLargeSheetSyncsQuickly() {
   assert.ok(elapsed < 15_000, `a 5,708-review Sheet must sync in under 15 s, took ${elapsed} ms`);
 }
 
+// A live Sheet's "Holiday Decoration" rows were matched only by vague "General
+// repairs" reviews and refused real holiday-lighting ones.
+function testHolidayDecorationAndUnknownKeywords() {
+  const store = storage({});
+  const context = sheetsContext(store, async () => { throw new Error("no network"); });
+  const F = context.__Fudge;
+  const review = (service, subcategory, text) => {
+    const classified = F.classify(`${service} ${subcategory}`);
+    return { service: classified, sourceServiceId: classified.matched ? classified.id : "", text, business: "Biz", placeName: "Biz" };
+  };
+  const vague = review("General repairs", "General repair", "Great job, very professional and on time.");
+  const holiday = review("Holiday lighting", "General holiday lighting", "They hung our holiday lights and decorations beautifully.");
+  assert.equal(F.serviceIdentity("Holiday Decoration").id, "holiday-lighting", "holiday decoration is a holiday-lighting job");
+  assert.equal(F.matchesServiceKeyword(holiday, "Holiday Decoration"), true, "a holiday-lighting review fills it");
+  assert.equal(F.matchesServiceKeyword(vague, "Holiday Decoration"), false, "vague praise does not");
+  // Any keyword Fudge cannot place must be named by the review, not inherited from the catch-all.
+  assert.equal(F.serviceIdentity("Zorbing Lessons").matched, false);
+  assert.equal(F.matchesServiceKeyword(vague, "Zorbing Lessons"), false, "an unknown keyword is not filled by vague praise");
+  assert.equal(F.matchesServiceKeyword(review("General repairs", "General repair", "Best zorbing lessons ever, the kids loved it."), "Zorbing Lessons"), true,
+    "a review that names the unknown keyword still matches");
+}
+
 function testAutomationQueueCannotWedge() {
   const worker = fs.readFileSync(path.join(root, "background.js"), "utf8");
   assert.match(worker, /AUTOMATION_PASS_DEADLINE_MS/, "a pass that never finishes is abandoned");
@@ -4700,7 +4722,8 @@ function testDeadSidePanelNamesTheDeadWorker() {
     ["picture row takes a text-only review after grace", testPictureRowTakesTextOnlyReviewAfterGrace],
     ["hung sync is abandoned", testHungSyncIsAbandoned],
     ["automation queue cannot wedge", testAutomationQueueCannotWedge],
-    ["large Sheet syncs quickly", testLargeSheetSyncsQuickly]
+    ["large Sheet syncs quickly", testLargeSheetSyncsQuickly],
+    ["holiday decoration and unknown keywords", testHolidayDecorationAndUnknownKeywords]
   ];
   let failed = 0;
   for (const [name, run] of tests) {

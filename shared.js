@@ -91,9 +91,10 @@ const Fudge = (() => {
     },
     {
       id: "holiday-lighting", label: "Holiday lighting", color: "#ef5b78", searchTerm: "christmas light installation",
-      terms: ["christmas lights", "christmas lighting", "holiday lights", "holiday lighting", "seasonal lights", "govee lights", "permanent lights"],
+      terms: ["christmas lights", "christmas lighting", "holiday lights", "holiday lighting", "seasonal lights", "govee lights", "permanent lights",
+        "holiday decoration", "holiday decorations", "holiday decor", "christmas decoration", "christmas decorations", "christmas decor", "christmas decorating"],
       subcategories: [
-        { id: "christmas-lights-installation", label: "Christmas lights installation", terms: ["christmas lights installation", "installed christmas lights", "holiday light installation", "installed holiday lights", "govee light installation", "permanent light installation", "christmas lights", "holiday lights", "govee lights", "permanent lights", "roofline lights", "holiday display", "seasonal display"] },
+        { id: "christmas-lights-installation", label: "Christmas lights installation", terms: ["christmas lights installation", "installed christmas lights", "holiday light installation", "installed holiday lights", "govee light installation", "permanent light installation", "christmas lights", "holiday lights", "govee lights", "permanent lights", "roofline lights", "holiday display", "seasonal display", "holiday decoration", "holiday decorations", "holiday decor", "christmas decoration", "christmas decorations", "christmas decor"] },
         { id: "holiday-light-removal", label: "Holiday light removal", terms: ["christmas light removal", "holiday light removal", "removed the lights"] },
         { id: "holiday-lighting-general", label: "General holiday lighting", terms: [] }
       ]
@@ -656,6 +657,10 @@ const Fudge = (() => {
     // If classification missed the family because the customer used natural
     // wording, strong review/business evidence may recover it. Never override a
     // confidently classified, different trade.
+    // A keyword Fudge cannot place in any trade lands on the "General repairs"
+    // catch-all, and so did every vague review ("great job, on time"). Sharing
+    // that bucket is not a match: such a keyword needs the review to say it.
+    if (!target.matched) return hasReviewEvidence || reviewMentionsKeyword(review, keyword);
     if (target.id !== actual.id) {
       return Boolean((!actual.matched || actualService?.generic) && (hasReviewEvidence || hasBusinessEvidence));
     }
