@@ -434,7 +434,18 @@ const SheetsService = (() => {
     return { row, rowNumber, id: row[0], fingerprint: row[1], service: row[2], subcategory: row[3], classifiedService, sourceServiceId, city: row[4], business: row[5], placeId: row[6], text: row[7], mode: modeFrom(row[8]), originalLinks: splitLinks(row[9]), driveLinks: splitLinks(row[10]).map((link) => Fudge.driveShareLink(link)).filter(Boolean), status: Fudge.normalize(row[11]) || "unused" };
   }
 
+  // Each review's keys and keyword matches never change during a sync, but they
+  // were recomputed for every Structure row and every Services keyword, which is
+  // what made one check on a large Reviews tab run for minutes.
+  const identityKeyCache = new WeakMap();
+  const keywordMatchCache = new WeakMap();
   const inventoryIdentityKeys = (item) => {
+    if (item && typeof item === "object" && identityKeyCache.has(item)) return identityKeyCache.get(item);
+    const keys = computeIdentityKeys(item);
+    if (item && typeof item === "object") identityKeyCache.set(item, keys);
+    return keys;
+  };
+  const computeIdentityKeys = (item) => {
     const keys = [];
     if (item?.id) keys.push(`id:${item.id}`);
     if (item?.fingerprint) keys.push(`fingerprint:${item.fingerprint}`);
@@ -459,13 +470,19 @@ const SheetsService = (() => {
     // review to one city fragments the pool once there are many cities.
     const wantedCity = Fudge.normalize(requirement.city);
     if (wantedCity && Fudge.normalize(item.city) !== wantedCity) return false;
-    return Fudge.matchesServiceKeyword({
-      service: item.classifiedService,
-      sourceServiceId: item.sourceServiceId,
-      text: item.text,
-      business: item.business,
-      placeName: item.business
-    }, requirement.service);
+    let matches = keywordMatchCache.get(item);
+    if (!matches) { matches = new Map(); keywordMatchCache.set(item, matches); }
+    const keyword = Fudge.normalize(requirement.service);
+    if (!matches.has(keyword)) {
+      matches.set(keyword, Fudge.matchesServiceKeyword({
+        service: item.classifiedService,
+        sourceServiceId: item.sourceServiceId,
+        text: item.text,
+        business: item.business,
+        placeName: item.business
+      }, requirement.service));
+    }
+    return matches.get(keyword);
   }
 
   // A sync asked for by a button, or by a start, waits for the one in flight and
@@ -511,6 +528,13 @@ const SheetsService = (() => {
     finally { headerCheckBusy = false; }
   }
 
+  const noteStage = async (stage) => {
+    try {
+      const { sheetsStatus: previous = null } = await chrome.storage.local.get({ sheetsStatus: null });
+      await chrome.storage.local.set({ sheetsStatus: { ...(previous || {}), stage, updatedAt: now() } });
+    } catch (_error) { /* progress text only */ }
+  };
+
   async function syncPass(options = {}) {
     syncing = true;
     try {
@@ -534,6 +558,9 @@ const SheetsService = (() => {
       }
       if (connectorVersion && connectorVersion < REQUIRED_CONNECTOR_VERSION) connectorOutdated = true;
       const [structureRows, reviewRows, progressRows, cityRows, serviceRows] = readValues;
+      // Say what the check is doing, so a long one reads as progress rather than a
+      // panel stuck on "Starting". The storage call also tells Chrome the worker is busy.
+      await noteStage(`Matching ${(reviewRows || []).length.toLocaleString("en-US")} reviews to ${(structureRows || []).length} Structure rows…`);
       // The Services tab is the list of trades actually offered. Anything outside it
       // is not worth collecting, so the scanner is told about it up front.
       const services = [];
@@ -972,7 +999,10 @@ const SheetsService = (() => {
           updates.push({ range: `Cities!A${city.rowNumber}:E${city.rowNumber}`, values: [city.row] });
         });
       }
-      if (updates.length) await batchWrite(spreadsheetId, updates, true);
+      if (updates.length) {
+        await noteStage(`Saving ${updates.length} change${updates.length === 1 ? "" : "s"} to the Sheet…`);
+        await batchWrite(spreadsheetId, updates, true);
+      }
       if (localReviews.length) {
         // A content scan can finish while this Sheet sync is writing. Re-read the
         // library and merge only the Sheet-owned status fields so a stale sync
@@ -1170,6 +1200,8 @@ const SheetsService = (() => {
           : error.message,
         noticeAt: now()
       };
+      // The check is over; its progress text must not linger as a stalled check.
+      delete status.stage;
       await chrome.storage.local.set({ sheetsStatus: status });
       return status;
     } finally { syncing = false; }

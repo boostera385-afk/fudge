@@ -215,7 +215,27 @@ const Fudge = (() => {
     ? value.map((item) => String(item || "").trim()).filter(Boolean)
     : String(value || "").split(/[|;\n]+/).map((item) => item.trim()).filter(Boolean);
   let SERVICE_RULES = [];
-  const serviceRuleFor = (keyword) => SERVICE_RULES.find((rule) => normalize(rule.keyword) === normalize(keyword)) || null;
+  // A Sheet check compares thousands of reviews against every keyword. Without
+  // these caches the same keyword rules, stems and classifications were rebuilt
+  // millions of times and one check on a 5,000-review Sheet ran for minutes.
+  // Everything cached depends only on its input and the rules, so the caches are
+  // emptied whenever the rules change, and capped so they cannot grow unbounded.
+  const caches = [];
+  const memo = (fn, limit = 20000) => {
+    const cache = new Map();
+    caches.push(cache);
+    return (value = "") => {
+      const key = String(value);
+      if (cache.has(key)) return cache.get(key);
+      const result = fn(key);
+      if (cache.size >= limit) cache.clear();
+      cache.set(key, result);
+      return result;
+    };
+  };
+  const clearCaches = () => caches.forEach((cache) => cache.clear());
+  let ruleIndex = new Map();
+  const serviceRuleFor = (keyword) => ruleIndex.get(normalize(keyword)) || null;
   const setServiceRules = (rules = []) => {
     SERVICE_RULES = (Array.isArray(rules) ? rules : []).map((source) => ({
       keyword: String(source.keyword || "").trim(),
@@ -232,6 +252,10 @@ const Fudge = (() => {
       rewriteServicePhrase: String(source.rewriteServicePhrase || source.keyword || "").trim(),
       equivalentServicePhrases: ruleList(source.equivalentServicePhrases)
     })).filter((rule) => rule.keyword);
+    ruleIndex = new Map();
+    // First rule wins, as the old linear search did.
+    SERVICE_RULES.forEach((rule) => { if (!ruleIndex.has(normalize(rule.keyword))) ruleIndex.set(normalize(rule.keyword), rule); });
+    clearCaches();
     // Unknown services still appear in the dashboard. Built-in services keep their
     // established display groups while Sheet-only services receive a simple group.
     for (let index = SERVICES.length - 1; index >= 0; index -= 1) {
@@ -298,14 +322,18 @@ const Fudge = (() => {
   };
   // Crude stemmer so "springs" matches "spring" and "matching" matches "matched".
   const stemWord = (word = "") => (word.length > 4 ? word.replace(/(?:ings|ing|ed|es|s)$/, "") : word);
-  const stemText = (value = "") => normalize(value).split(" ").filter(Boolean).map(stemWord).join(" ");
+  const stemText = memo((value) => normalize(value).split(" ").filter(Boolean).map(stemWord).join(" "));
   const termScore = (clean, terms = []) => terms.reduce((sum, rawTerm) => {
     const term = stemText(rawTerm);
     if (!term || !` ${clean} `.includes(` ${term} `)) return sum;
     const words = term.split(" ").length;
     return sum + (words * words * 3) + Math.min(term.length / 8, 4);
   }, 0);
-  const classify = (text = "") => {
+  // Returns a fresh copy each time, since callers may change what they are given.
+  const copyClassified = (value) => value && { ...value, subcategory: value.subcategory && { ...value.subcategory } };
+  const classifyCached = memo((text) => classifyUncached(text));
+  const classify = (text = "") => copyClassified(classifyCached(text));
+  const classifyUncached = (text = "") => {
     const clean = stemText(text);
     let best = SERVICES[SERVICES.length - 1];
     let bestScore = 0;
@@ -332,7 +360,9 @@ const Fudge = (() => {
       subcategory: { id: subcategory.id, label: subcategory.label, confidence: specific.score ? Math.min(99, Math.round(64 + specific.score * 2)) : 50 }
     };
   };
-  const serviceIdentity = (keyword = "") => {
+  const serviceIdentityCached = memo((keyword) => serviceIdentityUncached(keyword));
+  const serviceIdentity = (keyword = "") => copyClassified(serviceIdentityCached(keyword));
+  const serviceIdentityUncached = (keyword = "") => {
     const rule = serviceRuleFor(keyword);
     if (!rule) return classify(keyword);
     const family = SERVICES.find((service) => normalize(service.id) === normalize(rule.family) || normalize(service.label) === normalize(rule.family));
@@ -377,7 +407,18 @@ const Fudge = (() => {
   // the full Structure phrase. They are different for the business identity and
   // the review copy: "Ashton Plumbing" is not a toilet specialist, but "Ashton
   // Toilet Repairs" is; the review itself only needs to say "toilet".
+  // Depends only on the keyword and its classification, so it is cached on both.
+  const profileCache = new Map();
+  caches.push(profileCache);
   const keywordSignalProfile = (keyword, classified = classify(keyword)) => {
+    const key = `${keyword} ${classified?.id || ""} ${classified?.subcategory?.id || ""}`;
+    if (profileCache.has(key)) return profileCache.get(key);
+    const profile = keywordSignalProfileUncached(keyword, classified);
+    if (profileCache.size >= 5000) profileCache.clear();
+    profileCache.set(key, profile);
+    return profile;
+  };
+  const keywordSignalProfileUncached = (keyword, classified) => {
     const managed = serviceRuleFor(keyword);
     if (managed) return {
       id: serviceIdentity(keyword).id,

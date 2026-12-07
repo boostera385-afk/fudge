@@ -4484,6 +4484,39 @@ async function testHungSyncIsAbandoned() {
   assert.ok(next.syncedAt, "and it completes");
 }
 
+// Modelled on a live Sheet whose Reviews tab reached 5,708 rows: one check ran for
+// minutes, was cut off every time, and no tab opened for two days. The whole check
+// must stay well inside the time Chrome and the deadline allow.
+async function testLargeSheetSyncsQuickly() {
+  const subs = [["Garage doors", "General garage door repair"], ["Garage doors", "Opener & motor repair"], ["Garage doors", "Garage door installation"],
+    ["Electrical", "Outlets & switches"], ["Drywall", "General drywall work"], ["Holiday lighting", "Christmas lights installation"], ["Installation", "Furniture assembly"]];
+  const texts = ["They fixed our garage door spring fast, great price.", "Installed a quiet new opener motor.", "Patched the drywall hole perfectly.",
+    "Replaced two kitchen outlets.", "Hung our Christmas lights on the roof line.", "Assembled our IKEA wardrobe quickly."];
+  const reviewRows = Array.from({ length: 5708 }, (_, i) => {
+    const [service, subcategory] = subs[i % subs.length];
+    const photo = i % 10 === 0;
+    return [`google:r${i}`, `fp${i}`, service, subcategory, "", `Biz ${i % 300}`, `place${i % 300}`, `${texts[i % texts.length]} ${"Lovely team, on time. ".repeat(15)}${i}`,
+      photo ? "With Picture" : "Without Picture", photo ? `https://lh3.googleusercontent.com/p${i}=s0` : "No picture found",
+      photo ? `https://drive.google.com/file/d/drive${i}abcdefgh/view?usp=sharing` : "", i % 4 === 0 ? "Used" : "Unused", "", "", `https://www.google.com/search?q=${"x".repeat(300)}`, "2026-12-01", ""];
+  });
+  const keywords = ["Garage Door Replacement", "Garage Door Installation", "Garage Door Opener Replacement", "Outlet replacement", "Drywall Repair",
+    "Shower valve replacement", "Christmas Lights installations ", "Furniture Assembly", "Garage Door Repair", "Toilet replacement"];
+  const structureRows = Array.from({ length: 113 }, (_, i) => i % 2
+    ? [`REQ-${i + 2}`, "", keywords[i % keywords.length], "", "", "", "", "Waiting for reviews", "", "", "2026-12-05T00:00:00.000Z"]
+    : [`REQ-${i + 2}`, "", keywords[i % keywords.length], "", "Filled text", "https://drive.google.com/file/d/filledabcdefgh/view", "QC needed", "Filled", `google:r${i * 4}`, "Biz", "2026-12-05T00:00:00.000Z"]);
+  const serviceRows = [...new Set([...keywords.map((keyword) => keyword.trim()), "Windows Cleaning", "Pressure Washing", "Gutter Cleaning", "Carpet Cleaning",
+    "Upholstery Cleaning", "Govee Lights Installation", "Exterior Painting", "Interior Painting", "TV Mounting", "Picture hanging", "Junk Removal",
+    "Dryer Repair", "Moving Service", "Sofa Cleaning", "Gas Range Repair", "Roof Repair", "Fence Repair", "Tile Installation", "Faucet Replacement",
+    "Water Heater Repair", "Ceiling Fan Installation", "Door Installation", "Window Installation", "Cabinet Installation"])].map((keyword) => [keyword, "Active", "0"]);
+  const cityRows = Array.from({ length: 300 }, (_, i) => [`City${i}, TX`]);
+  const started = Date.now();
+  const { result } = await runSheetsSync({ structureRows, reviewRows, serviceRows, cityRows });
+  const elapsed = Date.now() - started;
+  assert.equal(result.ok, true, "the check completes");
+  assert.ok(result.syncedAt, "and records that it synced");
+  assert.ok(elapsed < 15_000, `a 5,708-review Sheet must sync in under 15 s, took ${elapsed} ms`);
+}
+
 function testAutomationQueueCannotWedge() {
   const worker = fs.readFileSync(path.join(root, "background.js"), "utf8");
   assert.match(worker, /AUTOMATION_PASS_DEADLINE_MS/, "a pass that never finishes is abandoned");
@@ -4666,7 +4699,8 @@ function testDeadSidePanelNamesTheDeadWorker() {
     ["dead side panel names the dead worker", testDeadSidePanelNamesTheDeadWorker],
     ["picture row takes a text-only review after grace", testPictureRowTakesTextOnlyReviewAfterGrace],
     ["hung sync is abandoned", testHungSyncIsAbandoned],
-    ["automation queue cannot wedge", testAutomationQueueCannotWedge]
+    ["automation queue cannot wedge", testAutomationQueueCannotWedge],
+    ["large Sheet syncs quickly", testLargeSheetSyncsQuickly]
   ];
   let failed = 0;
   for (const [name, run] of tests) {
