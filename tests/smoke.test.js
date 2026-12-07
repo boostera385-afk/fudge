@@ -4539,6 +4539,32 @@ function testHolidayDecorationAndUnknownKeywords() {
     "a review that names the unknown keyword still matches");
 }
 
+// On a live Sheet, Service Keywords were edited after rows were filled, which left
+// garage-door reviews in Furniture Assembly rows. A filled, unapproved row whose
+// review no longer fits is emptied and refilled; an approved row is left alone.
+async function testMismatchedFilledRowIsReplaced() {
+  const garage = ["g-1", "fp-g1", "Garage doors", "Garage door installation", "", "Door Co", "place-g1",
+    "They installed a brand new garage door for us.", "Without Picture", "No picture found", "", "Used", "2026-12-01", "REQ-2"];
+  const gallery = ["a-1", "fp-a1", "Installation", "General installation", "", "Vanda Gallery", "place-a1",
+    "An exceptional gallery with beautiful art, very elegant place.", "Without Picture", "No picture found", "", "Used", "2026-12-01", "REQ-4"];
+  const furniture = ["f-1", "fp-f1", "Installation", "Furniture assembly", "", "Assembly Pros", "place-f1",
+    "They assembled our IKEA wardrobe quickly.", "Without Picture", "No picture found", "", "Unused"];
+  const structureRows = [
+    ["REQ-2", "Self Write", "Furniture Assembly", "", garage[7], "", "QC needed", "Filled", "g-1", "Door Co", "2026-12-01"],
+    ["REQ-3", "Self Write", "Furniture Assembly", "", garage[7], "", "Approved", "Filled", "g-1", "Door Co", "2026-12-01"],
+    ["REQ-4", "Self Write", "Picture hanging", "", gallery[7], "", "QC needed", "Filled", "a-1", "Vanda Gallery", "2026-12-01"]
+  ];
+  const serviceRows = [["Furniture Assembly", "Active", "0"], ["Garage Door Installation", "Active", "0"], ["Picture hanging", "Active", "0"]];
+  const { valueUpdates } = await runSheetsSync({ structureRows, reviewRows: [garage, gallery, furniture], serviceRows });
+  const row = (n) => valueUpdates.find((update) => update.range === `Structure!A${n}:K${n}`)?.values[0];
+  assert.equal(row(2)?.[8], "f-1", "the mismatched row is refilled with a review that fits");
+  assert.equal(row(3), undefined, "an approved row is never touched");
+  assert.notEqual(row(4)?.[8], "a-1", "a gallery visitor's review does not stay in a picture-hanging row");
+  const status = (n) => valueUpdates.find((update) => update.range === `Reviews!L${n}:N${n}`)?.values[0][0];
+  assert.equal(status(2), "Unused", "the garage review goes back to the pool for a garage keyword");
+  assert.equal(status(3), "Rejected", "a review no active service can use is rejected, so it is not put back");
+}
+
 function testAutomationQueueCannotWedge() {
   const worker = fs.readFileSync(path.join(root, "background.js"), "utf8");
   assert.match(worker, /AUTOMATION_PASS_DEADLINE_MS/, "a pass that never finishes is abandoned");
@@ -4723,7 +4749,8 @@ function testDeadSidePanelNamesTheDeadWorker() {
     ["hung sync is abandoned", testHungSyncIsAbandoned],
     ["automation queue cannot wedge", testAutomationQueueCannotWedge],
     ["large Sheet syncs quickly", testLargeSheetSyncsQuickly],
-    ["holiday decoration and unknown keywords", testHolidayDecorationAndUnknownKeywords]
+    ["holiday decoration and unknown keywords", testHolidayDecorationAndUnknownKeywords],
+    ["mismatched filled row is replaced", testMismatchedFilledRowIsReplaced]
   ];
   let failed = 0;
   for (const [name, run] of tests) {

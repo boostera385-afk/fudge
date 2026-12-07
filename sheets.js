@@ -41,6 +41,8 @@ const SheetsService = (() => {
   // one, flagged for QC — the scanner has been accepting those for it since then.
   const PHOTO_GRACE_MS = 5 * 60 * 1000;
   const NO_PHOTO_STATUS = "Filled – no photo";
+  const SERVICE_COUNT_INTERVAL_MS = 10 * 60 * 1000;
+  let lastServiceCountAt = 0;
   const softError = (message) => {
     const error = new Error(message);
     error.transient = true;
@@ -464,6 +466,12 @@ const SheetsService = (() => {
 
   function itemMatches(item, requirement) {
     if (item.status !== "unused" || item.mode !== requirement.mode) return false;
+    return reviewFitsKeyword(item, requirement);
+  }
+
+  // The keyword and city half of a match, whatever the review's status or shape.
+  // Also used to re-check a row that is already filled.
+  function reviewFitsKeyword(item, requirement) {
     const target = Fudge.serviceIdentity(requirement.service);
     if (item.sourceServiceId && target.matched && item.sourceServiceId !== target.id) return false;
     // A requirement with no city draws on the whole inventory. Pinning every
@@ -803,6 +811,33 @@ const SheetsService = (() => {
         structureState.push(state);
       });
 
+      // A filled row keeps its review until someone approves it. If the review no
+      // longer fits the row — most often because the Service Keyword was changed
+      // after filling, which left garage-door reviews in Furniture Assembly rows —
+      // the row is emptied and filled again. Approved rows are never touched. The
+      // review goes back to the pool if another active service can use it, and is
+      // rejected otherwise, so the connector cannot put it straight back.
+      const inventoryById = new Map(inventory.map((item) => [item.id, item]));
+      structureState.forEach((state) => {
+        if (!state.row[8] || !state.row[4]) return;
+        if (Fudge.normalize(state.row[6]) === "approved") return;
+        const item = inventoryById.get(state.row[8]);
+        if (!item || reviewFitsKeyword(item, state)) return;
+        const usefulElsewhere = activeServiceKeywords.some((keyword) => reviewFitsKeyword(item, { service: keyword, city: "" }));
+        const local = localById.get(item.id);
+        item.row[12] = ""; item.row[13] = "";
+        if (usefulElsewhere) {
+          item.status = "unused"; item.row[11] = "Unused";
+          if (local) { local.usedAt = null; local.releasedAt = null; local.requestId = ""; }
+        } else {
+          item.status = "rejected"; item.row[11] = "Rejected"; item.row[16] = "Did not match its Structure row or any active service";
+          if (local) { local.rejectedAt = now(); local.usedAt = null; local.releasedAt = null; local.requestId = ""; }
+          if (item.rowNumber > 1) updates.push({ range: `Reviews!Q${item.rowNumber}`, values: [[item.row[16]]] });
+        }
+        if (item.rowNumber > 1) updates.push({ range: `Reviews!L${item.rowNumber}:N${item.rowNumber}`, values: [[item.row[11], item.row[12], item.row[13]]] });
+        state.row[4] = ""; state.row[5] = ""; state.row[6] = ""; state.row[7] = "Replacing mismatched review"; state.row[8] = ""; state.row[9] = "";
+      });
+
       // A review may appear twice in an old Sheet under different Google IDs or
       // fingerprints. Claim every already-filled review by ID, fingerprint and a
       // text+business fallback. If the same underlying review filled two Structure
@@ -960,7 +995,12 @@ const SheetsService = (() => {
         addDeficit(state, 2 - found);
       });
 
-      if (services.length) {
+      // The Services tab's "collected" count is for reading only, and recounting
+      // every review against every trade was the largest cost left in a sync on a
+      // big Sheet. It is refreshed every few minutes instead of every 30 seconds.
+      const recountServices = Date.now() - lastServiceCountAt >= SERVICE_COUNT_INTERVAL_MS;
+      if (services.length && recountServices) {
+        lastServiceCountAt = Date.now();
         const counts = new Map();
         services.forEach((service) => counts.set(service.key, 0));
         inventory.forEach((item) => {
