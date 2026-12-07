@@ -234,9 +234,12 @@ function testJpegDownloadUrlsPreserveQueries() {
   assert.equal(context.jpegPhotoUrl_("https://lh3.googleusercontent.com/p/photo=w400-h300-rw?token=abc"),
     "https://lh3.googleusercontent.com/p/photo=w400-h300-rj?token=abc", "request JPEG in the image path, not after the query string");
   assert.equal(context.jpegPhotoUrl_("https://lh5.ggpht.com/p/photo=s0-rw"),
-    "https://lh5.ggpht.com/p/photo=s0-rj", "the older Google photo CDN must also request JPEG instead of WebP");
+    "https://lh5.ggpht.com/p/photo=s2048-rj", "the older Google photo CDN must also request JPEG instead of WebP, at web size");
   assert.equal(context.jpegPhotoUrl_("https://lh3.googleusercontent.com/p/photo?token=abc"),
-    "https://lh3.googleusercontent.com/p/photo=s0-rj?token=abc");
+    "https://lh3.googleusercontent.com/p/photo=s2048-rj?token=abc");
+  // The full original ran to about 12 MB a picture and filled the Drive.
+  assert.equal(context.jpegPhotoUrl_("https://lh3.googleusercontent.com/p/photo=w4000-h3000"),
+    "https://lh3.googleusercontent.com/p/photo=s2048-rj", "anything larger than web size is capped");
   assert.equal(context.jpegPhotoUrl_("https://images.example/photo.png?source=googleusercontent.com"),
     "https://images.example/photo.png?source=googleusercontent.com", "only Google CDN hosts use Google's encoding options");
   const Fudge = loadShared();
@@ -3123,7 +3126,7 @@ function testSheetOnlyQueueFillsAndReplaces() {
   assert.equal(structureRows[1][5], "https://drive.google.com/file/d/uploaded-2-0123456789/view?usp=sharing\nhttps://drive.google.com/file/d/uploaded-3-0123456789/view?usp=sharing",
     "pictures not yet in Drive are copied there, and the cell holds one Drive link per line");
   assert.equal(reviewsRows[2][10], structureRows[1][5], "the review keeps its new Drive links too");
-  assert.deepEqual(fetched, ["https://lh3.googleusercontent.com/legacy=s0-rj", "https://lh3.googleusercontent.com/original-two-a=s0-rj", "https://lh3.googleusercontent.com/original-two-b=w400-h300-rj"], "pictures are downloaded as JPEG");
+  assert.deepEqual(fetched, ["https://lh3.googleusercontent.com/legacy=s2048-rj", "https://lh3.googleusercontent.com/original-two-a=s2048-rj", "https://lh3.googleusercontent.com/original-two-b=w400-h300-rj"], "pictures are downloaded as JPEG at web size, never the full original");
   assert.ok(created.length === 3 && created.every((name) => /\.jpg$/.test(name)), "and saved to Drive as .jpg");
   assert.ok(structureRows.every((row) => !/googleusercontent/.test(row[5])), "Picture Links never carry a Google link");
   assert.equal(structureRows[1][6], "QC needed");
@@ -3518,11 +3521,16 @@ async function testCompletedKeywordStillUploadsPictures() {
   const store = storage({ runState: "running", saveToDrive: true });
   const context = backgroundContext(store, { queued: [] });
   let uploads = 0;
-  context.Fudge.getReviews = async () => [{ id: "saved", photos: ["https://lh3.googleusercontent.com/saved=s0"], drivePhotos: [] }];
-  context.SheetsService.saveReviews = async () => { uploads += 1; return { uploaded: 1 }; };
+  let uploaded = [];
+  context.Fudge.getReviews = async () => [
+    { id: "used", usedAt: "2026-12-07T00:00:00.000Z", photos: ["https://lh3.googleusercontent.com/used=s0"], drivePhotos: [] },
+    { id: "unused", photos: ["https://lh3.googleusercontent.com/unused=s0"], drivePhotos: [] }
+  ];
+  context.SheetsService.saveReviews = async (batch) => { uploads += 1; uploaded = batch.map((review) => review.id); return { uploaded: batch.length }; };
   await context.runSheetsAutomation({ force: true });
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(uploads, 1, "Drive catch-up must run even when the completed keyword has no next Google job");
+  assert.deepEqual(Array.from(uploaded), ["used"], "only a review a row is using is copied to Drive; unused ones wait until a row picks them");
 }
 
 async function testTabControlAppliesWhileRunning() {
@@ -4036,7 +4044,7 @@ function testConnectorInstallsAndReportsItsOwnAutomation() {
       newTrigger: (handler) => {
         created.push(handler);
         const builder = {
-          timeBased: () => ({ everyMinutes: () => ({ create() { installed.push(handler); } }) }),
+          timeBased: () => ({ everyMinutes: () => ({ create() { installed.push(handler); } }), everyHours: () => ({ create() { installed.push(handler); } }) }),
           forSpreadsheet: () => ({ onEdit: () => ({ create() { installed.push(handler); } }) })
         };
         return builder;
@@ -4049,7 +4057,7 @@ function testConnectorInstallsAndReportsItsOwnAutomation() {
 
   const result = context.installAutomation_();
   assert.equal(result.ok, true);
-  assert.deepEqual(created.slice().sort(), ["fudgeProcessQueue", "fudgeRephrasePass", "fudgeRewriteOnEdit"], "all three triggers are installed without touching the editor");
+  assert.deepEqual(created.slice().sort(), ["fudgeDriveMaintenance", "fudgeProcessQueue", "fudgeRephrasePass", "fudgeRewriteOnEdit"], "every trigger, the Drive cleanup included, is installed without touching the editor");
   const state = context.automationState_();
   assert.equal(state.queueTrigger, true);
   assert.equal(state.rephraseTrigger, true);
@@ -4514,7 +4522,9 @@ async function testLargeSheetSyncsQuickly() {
   const elapsed = Date.now() - started;
   assert.equal(result.ok, true, "the check completes");
   assert.ok(result.syncedAt, "and records that it synced");
-  assert.ok(elapsed < 15_000, `a 5,708-review Sheet must sync in under 15 s, took ${elapsed} ms`);
+  // Typically 5-10 s. The bound is loose so a busy machine does not fail it; the
+  // regression it guards against ran for more than five minutes.
+  assert.ok(elapsed < 30_000, `a 5,708-review Sheet must sync in under 30 s, took ${elapsed} ms`);
 }
 
 // A live Sheet's "Holiday Decoration" rows were matched only by vague "General
@@ -4563,6 +4573,111 @@ async function testMismatchedFilledRowIsReplaced() {
   const status = (n) => valueUpdates.find((update) => update.range === `Reviews!L${n}:N${n}`)?.values[0][0];
   assert.equal(status(2), "Unused", "the garage review goes back to the pool for a garage keyword");
   assert.equal(status(3), "Rejected", "a review no active service can use is rejected, so it is not put back");
+}
+
+// A person may paste their own picture into a "Filled – no photo" row; Fudge must
+// keep it. Otherwise such a row is upgraded once a matching photo review is in
+// Drive, unless someone has already approved it.
+async function testNoPhotoRowsManualPictureAndUpgrade() {
+  const NL = String.fromCharCode(10);
+  const text = (id, place, words) => [id, `fp-${id}`, "Installation", "Furniture assembly", "", place, `place-${id}`, words, "Without Picture", "No picture found", "", "Used", "2026-12-01", ""];
+  const photo = ["p-1", "fp-p1", "Installation", "Furniture assembly", "", "Photo Pros", "place-p1", "They assembled our IKEA bed frame and dresser.", "With Picture",
+    "https://lh3.googleusercontent.com/p1=s0", "https://drive.google.com/file/d/drivep1abcdefgh/view?usp=sharing", "Unused"];
+  const structureRows = [
+    ["REQ-2", "", "Furniture Assembly", "", "They assembled our wardrobe.", "https://drive.google.com/file/d/manualabcdefgh/view", "QC needed", "Filled – no photo", "t-1", "Biz A", "2026-12-01"],
+    ["REQ-3", "", "Furniture Assembly", "", "They assembled our desk.", "", "QC needed", "Filled – no photo", "t-2", "Biz B", "2026-12-01"],
+    ["REQ-4", "", "Furniture Assembly", "", "They assembled our shelves.", "", "Approved", "Filled – no photo", "t-3", "Biz C", "2026-12-01"]
+  ];
+  const reviewRows = [text("t-1", "Biz A", "They assembled our wardrobe."), text("t-2", "Biz B", "They assembled our desk."), text("t-3", "Biz C", "They assembled our shelves."), photo];
+  const { valueUpdates } = await runSheetsSync({ structureRows, reviewRows, serviceRows: [["Furniture Assembly", "Active", "0"]] });
+  const row = (n) => valueUpdates.find((update) => update.range === `Structure!A${n}:K${n}`)?.values[0];
+  assert.equal(row(2)?.[7], "Filled – manual photo", "a hand-added picture relabels the row");
+  assert.equal(row(2)[8], "t-1", "and its review is kept");
+  assert.equal(row(2)[5], "https://drive.google.com/file/d/manualabcdefgh/view", "and the picture is left exactly as pasted");
+  assert.equal(row(3)?.[8], "p-1", "a text-only fill is upgraded to the photo review now in Drive");
+  assert.equal(row(3)[7], "Filled");
+  assert.equal(row(3)[5], "https://drive.google.com/file/d/drivep1abcdefgh/view?usp=sharing");
+  assert.equal(row(4), undefined, "an approved row is never swapped");
+  const released = valueUpdates.find((update) => update.range === "Reviews!L3:N3")?.values[0];
+  assert.equal(released?.[0], "Unused", "the text-only review it replaced goes back to the pool");
+  void NL;
+}
+
+// The connector's cleanup deletes old unused pictures and notes it in the Reviews
+// tab. The extension's library must forget those links, or it writes them back.
+async function testRemovedDriveCopyIsForgotten() {
+  const link = "https://drive.google.com/file/d/gonefileabcdefgh/view?usp=sharing";
+  const original = "https://lh3.googleusercontent.com/gone=s0";
+  const review = { id: "gone", author: "A", text: "They assembled our IKEA wardrobe.", rating: 5, placeName: "Biz", placeId: "place-gone",
+    photos: [original], drivePhotos: [{ id: "gonefileabcdefgh", shareLink: link }], service: { id: "installation", label: "Installation", subcategory: { id: "furniture-assembly", label: "Furniture assembly" } } };
+  const row = ["gone", "fp-gone", "Installation", "Furniture assembly", "", "Biz", "place-gone", review.text, "With Picture", original, "", "Unused", "", "", "", "", "Drive copy removed after 10 days"];
+  const run = await runSheetsSync({ structureRows: [], reviewRows: [row], localReviews: [review] });
+  const rewrite = run.valueUpdates.find((update) => /^Reviews!(?:H|J)2:K2$/.test(update.range));
+  assert.equal(rewrite, undefined, "the deleted Drive link is not written back to the Reviews tab");
+  const saved = run.store.data.reviews.find((item) => item.id === "gone");
+  assert.equal((saved.drivePhotos || []).filter(Boolean).length, 0, "the library forgets the deleted Drive copy");
+}
+
+// Daily Drive cleanup in the connector: old unused pictures are deleted for good
+// and their links cleared; pictures behind a Structure row are kept and shrunk.
+function testDriveMaintenanceDeletesOldUnusedAndShrinksUsed() {
+  const day = 24 * 60 * 60 * 1000;
+  const file = (id, ageDays, size) => ({ id, created: new Date(Date.now() - ageDays * day), size, trashed: false,
+    getId() { return this.id; }, getSize() { return this.size; }, getDateCreated() { return this.created; }, setTrashed(value) { this.trashed = value; } });
+  const files = [file("oldunusedabcdefgh", 20, 12e6), file("oldusedabcdefghi", 20, 12e6), file("newunusedabcdefg", 2, 12e6)];
+  const drive = (id) => `https://drive.google.com/file/d/${id}/view?usp=sharing`;
+  const tabs = {
+    Structure: [["REQ-2", "", "Furniture Assembly", "", "text", drive("oldusedabcdefghi"), "Approved", "Filled", "r-used", "Biz", ""]],
+    Reviews: [
+      ["r-old", "", "", "", "", "", "", "", "With Picture", "", drive("oldunusedabcdefgh"), "Unused", "", "", "", "", ""],
+      ["r-used", "", "", "", "", "", "", "", "With Picture", "", drive("oldusedabcdefghi"), "Used", "", "", "", "", ""],
+      ["r-new", "", "", "", "", "", "", "", "With Picture", "", drive("newunusedabcdefg"), "Unused", "", "", "", "", ""]
+    ]
+  };
+  const sheet = (name) => ({
+    getName: () => name,
+    getLastRow: () => tabs[name].length + 1,
+    getRange(row, column, rows = 1, columns = 1) {
+      return {
+        getDisplayValues: () => tabs[name].slice(row - 2, row - 2 + rows).map((source) => Array.from({ length: columns }, (_, i) => String(source[column - 1 + i] ?? ""))),
+        setValues: (values) => values.forEach((source, r) => source.forEach((value, c) => { tabs[name][row - 2 + r][column - 1 + c] = value; }))
+      };
+    }
+  });
+  const requests = [];
+  const properties = {};
+  const context = {
+    PropertiesService: { getScriptProperties: () => ({ getProperty: (key) => key === "FUDGE_SPREADSHEET_ID" ? "sheet-1" : (properties[key] ?? null), setProperty: (key, value) => { properties[key] = value; }, deleteProperty: (key) => { delete properties[key]; } }) },
+    SpreadsheetApp: { openById: () => ({ getSheetByName: (name) => tabs[name] ? sheet(name) : null }), flush() {} },
+    LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+    ScriptApp: { getOAuthToken: () => "token" },
+    MimeType: { JPEG: "image/jpeg" },
+    DriveApp: { getFolderById: () => ({ getFiles: () => { let i = 0; return { hasNext: () => i < files.length, next: () => files[i++], getContinuationToken: () => "t" }; } }) },
+    UrlFetchApp: { fetch(url, params) {
+      requests.push(`${params.method} ${url.replace(/\?.*$/, "")}`);
+      if (params.method === "get" && /fields=thumbnailLink/.test(url)) return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ thumbnailLink: "https://lh3.googleusercontent.com/drive-storage/thumb=s220" }) };
+      if (params.method === "get" && /thumb=s2048$/.test(url)) return { getResponseCode: () => 200, getBlob: () => ({ getContentType: () => "image/jpeg", getBytes: () => new Array(400000).fill(1) }) };
+      if (params.method === "get" && /revisions/.test(url)) return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ revisions: [{ id: "old" }, { id: "new" }] }) };
+      if (params.method === "patch") return { getResponseCode: () => 200 };
+      if (params.method === "delete") return { getResponseCode: () => 204 };
+      return { getResponseCode: () => 404 };
+    } }
+  };
+  properties.FUDGE_DRIVE_FOLDER_ID = "folder-1";
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(root, "apps-script.gs"), "utf8"), context);
+  const result = context.driveMaintenance_({ force: true });
+  assert.equal(result.deleted, 1, "only the old picture no row uses is deleted");
+  assert.ok(requests.includes("delete https://www.googleapis.com/drive/v3/files/oldunusedabcdefgh"), "it is deleted permanently, not trashed");
+  assert.ok(!requests.some((request) => /files\/(?:oldusedabcdefghi|newunusedabcdefg)$/.test(request) && request.startsWith("delete")), "used and recent pictures are kept");
+  assert.ok(requests.includes("patch https://www.googleapis.com/upload/drive/v3/files/oldusedabcdefghi"), "a large kept picture is re-saved at web size under the same file");
+  assert.ok(requests.includes("delete https://www.googleapis.com/drive/v3/files/oldusedabcdefghi/revisions/old"), "and its full-size revision is removed");
+  assert.equal(tabs.Reviews[0][10], "", "the deleted picture's link is cleared from the Reviews tab");
+  assert.equal(tabs.Reviews[0][16], "Drive copy removed after 10 days", "and the review says why");
+  assert.equal(tabs.Reviews[1][10], drive("oldusedabcdefghi"), "a used review keeps its link");
+  assert.equal(result.finished, true);
+  assert.ok(properties.FUDGE_DRIVE_MAINTENANCE_AT, "a finished pass is recorded so the next one waits a day");
+  assert.equal(context.driveMaintenance_({ force: false }).skipped, true, "the hourly trigger does nothing until the next pass is due");
 }
 
 function testAutomationQueueCannotWedge() {
@@ -4751,7 +4866,10 @@ function testDeadSidePanelNamesTheDeadWorker() {
     ["automation queue cannot wedge", testAutomationQueueCannotWedge],
     ["large Sheet syncs quickly", testLargeSheetSyncsQuickly],
     ["holiday decoration and unknown keywords", testHolidayDecorationAndUnknownKeywords],
-    ["mismatched filled row is replaced", testMismatchedFilledRowIsReplaced]
+    ["mismatched filled row is replaced", testMismatchedFilledRowIsReplaced],
+    ["no-photo rows keep manual pictures and upgrade", testNoPhotoRowsManualPictureAndUpgrade],
+    ["removed Drive copy is forgotten", testRemovedDriveCopyIsForgotten],
+    ["Drive maintenance deletes old unused and shrinks used", testDriveMaintenanceDeletesOldUnusedAndShrinksUsed]
   ];
   let failed = 0;
   for (const [name, run] of tests) {

@@ -6,7 +6,7 @@ const SheetsService = (() => {
   const SERVICE_HEADERS = ["Service Keyword", "Status", "Reviews Collected", "Notes", "Search Term", "Business Name Keywords", "Review Keywords", "Required Review Keywords", "Google Filter Keywords", "Exclude Keywords", "Service Family", "Subcategory", "Topic Filter Required", "Collect Family Reviews", "Rewrite Service Phrase", "Equivalent Service Phrases"];
   // The connector lives inside the user's spreadsheet, so it can be older than the
   // extension. Anything above version 1 knows about the Cities and Services tabs.
-  const REQUIRED_CONNECTOR_VERSION = 45;
+  const REQUIRED_CONNECTOR_VERSION = 46;
   // The selected tab limit controls how many distinct keywords the Sheet returns.
   const DEFAULT_PARALLEL_JOBS = 3;
   const MAX_PARALLEL_JOBS = 6;
@@ -41,6 +41,8 @@ const SheetsService = (() => {
   // one, flagged for QC — the scanner has been accepting those for it since then.
   const PHOTO_GRACE_MS = 5 * 60 * 1000;
   const NO_PHOTO_STATUS = "Filled – no photo";
+  // A person pasted their own picture into a "Filled – no photo" row.
+  const MANUAL_PHOTO_STATUS = "Filled – manual photo";
   const SERVICE_COUNT_INTERVAL_MS = 10 * 60 * 1000;
   let lastServiceCountAt = 0;
   const softError = (message) => {
@@ -702,6 +704,13 @@ const SheetsService = (() => {
         // the Drive links arrive in the library later. Carry them into the row;
         // otherwise Drive Picture Links, and every Structure row filled from it,
         // stays empty for good.
+        // The connector's daily cleanup deleted this review's Drive copy. The
+        // library must forget it too, or the next sync writes the dead link back.
+        const driveRemoved = /^drive copy removed/i.test(clean(entry.row[16]));
+        if (driveRemoved && local && (local.drivePhotos || []).some(Boolean)) {
+          local.drivePhotos = [];
+          local.droppedDrivePhotos = true;
+        }
         const localDrive = (localById.get(id)?.drivePhotos || []).map((photo) => Fudge.driveShareLink(photo?.shareLink || photo?.id || photo?.viewLink || photo?.directLink || "")).filter(Boolean);
         const sheetDrive = splitLinks(entry.row[10]).map((link) => Fudge.driveShareLink(link)).filter(Boolean);
         const driveLinks = (localDrive.length > sheetDrive.length ? localDrive : sheetDrive).join("\n");
@@ -824,6 +833,10 @@ const SheetsService = (() => {
       const inventoryById = new Map(inventory.map((item) => [item.id, item]));
       structureState.forEach((state) => {
         if (!state.row[8] || !state.row[4]) return;
+        // A picture someone pasted by hand into a text-only fill is theirs: the
+        // row is relabelled and never emptied or swapped by Fudge again.
+        if (clean(state.row[7]) === NO_PHOTO_STATUS && clean(state.row[5])) state.row[7] = MANUAL_PHOTO_STATUS;
+        if (clean(state.row[7]) === MANUAL_PHOTO_STATUS) return;
         if (Fudge.normalize(state.row[6]) === "approved") return;
         const item = inventoryById.get(state.row[8]);
         if (!item || reviewFitsKeyword(item, state)) return;
@@ -929,6 +942,31 @@ const SheetsService = (() => {
         if (candidate.rowNumber > 1) updates.push({ range: `Reviews!L${candidate.rowNumber}:N${candidate.rowNumber}`, values: [[candidate.row[11], candidate.row[12], candidate.row[13]]] });
         const local = localById.get(candidate.id);
         if (local) { local.usedAt = candidate.row[12]; local.releasedAt = null; local.requestId = requirement.requestId; }
+      });
+
+      // A row filled without a photo is upgraded once a matching photo review is in
+      // Drive, as long as nobody has approved it or added a picture by hand. Empty
+      // rows were served first above, so this only uses what is left over.
+      structureState.forEach((state) => {
+        if (state.mode !== "photo" || clean(state.row[7]) !== NO_PHOTO_STATUS || clean(state.row[5])) return;
+        if (Fudge.normalize(state.row[6]) !== "qc needed") return;
+        const candidate = inventory.find((item) => item.driveLinks.length && itemMatches(item, state)
+          && !inventoryIdentityKeys(item).some((key) => claimedReviewKeys.has(key)));
+        if (!candidate) return;
+        const previous = inventoryById.get(state.row[8]);
+        if (previous) {
+          previous.status = "unused"; previous.row[11] = "Unused"; previous.row[12] = ""; previous.row[13] = "";
+          if (previous.rowNumber > 1) updates.push({ range: `Reviews!L${previous.rowNumber}:N${previous.rowNumber}`, values: [[previous.row[11], previous.row[12], previous.row[13]]] });
+          const local = localById.get(previous.id);
+          if (local) { local.usedAt = null; local.releasedAt = null; local.requestId = ""; }
+        }
+        inventoryIdentityKeys(candidate).forEach((key) => { claimedReviewKeys.add(key); claimedOwners.set(key, candidate.id); });
+        candidate.status = "used"; candidate.row[11] = "Used"; candidate.row[12] = now(); candidate.row[13] = state.requestId;
+        if (candidate.rowNumber > 1) updates.push({ range: `Reviews!L${candidate.rowNumber}:N${candidate.rowNumber}`, values: [[candidate.row[11], candidate.row[12], candidate.row[13]]] });
+        const local = localById.get(candidate.id);
+        if (local) { local.usedAt = candidate.row[12]; local.releasedAt = null; local.requestId = state.requestId; }
+        state.row[4] = candidate.text; state.row[5] = candidate.driveLinks.join(String.fromCharCode(10)); state.row[6] = "QC needed";
+        state.row[7] = "Filled"; state.row[8] = candidate.id; state.row[9] = candidate.business; state.row[10] = now();
       });
 
       // Why each still-empty row is waiting, grouped per keyword, for the panel.
@@ -1058,6 +1096,7 @@ const SheetsService = (() => {
           requestId: review.requestId || ""
         }]));
         const adoptedDrive = new Map(localReviews.filter((review) => review.adoptedDrivePhotos).map((review) => [review.id, review.drivePhotos]));
+        const droppedDrive = new Set(localReviews.filter((review) => review.droppedDrivePhotos).map((review) => review.id));
         const driveCount = (photos) => (photos || []).filter((photo) => photo?.id).length;
         const latestReviews = await Fudge.getReviews();
         const reconciled = latestReviews.map((review) => {
@@ -1066,9 +1105,20 @@ const SheetsService = (() => {
           // Drive links the Sheet supplied win only over a library that has fewer.
           const adopted = adoptedDrive.get(review.id);
           if (adopted && driveCount(adopted) > driveCount(review.drivePhotos)) merged.drivePhotos = adopted;
+          if (droppedDrive.has(review.id)) { merged.drivePhotos = []; delete merged.droppedDrivePhotos; }
           return merged;
         });
         await Fudge.saveReviews(reconciled);
+        // The upload index maps a picture URL to its Drive file and would rebuild
+        // the deleted link on the next upload, so those entries go as well.
+        if (droppedDrive.size) {
+          const { drivePhotoIndex = {} } = await chrome.storage.local.get({ drivePhotoIndex: {} });
+          let changed = false;
+          latestReviews.filter((review) => droppedDrive.has(review.id)).forEach((review) => {
+            (review.photos || []).forEach((url) => { if (drivePhotoIndex[url]) { delete drivePhotoIndex[url]; changed = true; } });
+          });
+          if (changed) await chrome.storage.local.set({ drivePhotoIndex });
+        }
       }
       const isExhausted = (key) => Fudge.normalize(progressByKey.get(key)?.row[6]) === "yes";
       // A requirement names a keyword, not a place. Give each keyword a stable,
@@ -1209,7 +1259,11 @@ const SheetsService = (() => {
       // Self-heal the Sheet's own automation. If its triggers are missing — never
       // installed, deleted, or disabled by Google after a run of failures — try
       // once per sync to put them back, then report whatever is still wrong.
-      const repairAutomation = Boolean(connectorAutomation && !(connectorAutomation.queueTrigger && connectorAutomation.rephraseTrigger));
+      // The Drive cleanup trigger exists from connector 46 on; an older one would
+      // be asked to install it on every sync for nothing.
+      const wantsMaintenance = Number(connectorAutomation?.connectorVersion || 0) >= 46;
+      const repairAutomation = Boolean(connectorAutomation && !(connectorAutomation.queueTrigger && connectorAutomation.rephraseTrigger
+        && (!wantsMaintenance || connectorAutomation.maintenanceTrigger)));
       const status = { ok: true, syncedAt: now(), spreadsheetId, connectorOutdated, serviceCount: activeServiceKeywords.length, newReviews: newRows.length, nextJobs, filled: unfilled.length - structureState.filter((state) => !state.row[8] && !state.row[4]).length, nextJob, cityCount: cities.length, exhaustedEverywhere: [...new Set(exhaustedEverywhere)], pausedEverywhere: [...new Set(pausedEverywhere)], waiting, automation: connectorAutomation };
       softFailures = 0;
       const sheetKnownReviewContentKeys = [...new Set(inventory.map((item) => Fudge.reviewContentKey(item)).filter(Boolean))];

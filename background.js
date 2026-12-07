@@ -609,7 +609,10 @@ async function catchUpDriveUploads() {
   driveUploadBusy = true;
   try {
     const reviews = await Fudge.getReviews();
-    const pending = reviews.filter((review) => (review.photos || []).some((url, index) =>
+    // Only reviews a Structure row is actually using. Copying every collected
+    // photo review to Drive ahead of time is what filled the Drive; the Sheet
+    // connector copies a review's pictures when a row is about to take it.
+    const pending = reviews.filter((review) => review.usedAt && !review.rejectedAt && (review.photos || []).some((url, index) =>
       !review.drivePhotos?.[index]?.id));
     if (!pending.length) {
       await setLocal({ driveUploadError: "" });

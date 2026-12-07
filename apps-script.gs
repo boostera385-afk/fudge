@@ -7,7 +7,7 @@ const FUDGE_SECRET = "__FUDGE_SECRET__";
 // Bumped whenever this connector's required behavior changes. Fudge reads it from
 // every response so it can tell you when the copy inside your Sheet is older than
 // the extension expects, instead of failing with an unhelpful error.
-const FUDGE_CONNECTOR_VERSION = 45;
+const FUDGE_CONNECTOR_VERSION = 46;
 const FUDGE_WRITER_PROMPT_VERSION = 23;
 const FUDGE_DEFAULT_MALE_NAMES = ["James", "Michael", "Daniel", "David", "Matthew", "Ryan", "Jason", "Andrew", "Brian", "Kevin"];
 const FUDGE_CTA_TEMPLATE_COUNT = 12;
@@ -17,6 +17,17 @@ const FUDGE_INSTANT_REPHRASE_LIMIT = 10;
 // Reviews whose pictures the queue copies to Drive itself in one run. Each costs
 // a download and an upload per picture, so a backlog is worked off a few a minute.
 const FUDGE_QUEUE_DRIVE_UPLOADS = 5;
+// Pictures are saved at web size. Google's full original ran to about 12 MB a
+// picture and filled the Drive; 2048 px on the long side is about 0.3-0.6 MB and
+// looks the same in a Sheet or on a website.
+const FUDGE_PHOTO_MAX_SIZE = 2048;
+// Daily Drive cleanup: a picture older than this whose review is not used in any
+// Structure row is deleted permanently. Pictures behind a Structure row are kept.
+const FUDGE_DRIVE_KEEP_DAYS = 10;
+// Pictures behind Structure rows that are larger than this are re-saved at web
+// size under the same file, so their links keep working.
+const FUDGE_SHRINK_ABOVE_BYTES = 1.5 * 1024 * 1024;
+const FUDGE_DRIVE_REMOVED_NOTE = "Drive copy removed after " + FUDGE_DRIVE_KEEP_DAYS + " days";
 // Apps Script stops a request after six minutes, so the instant path keeps going
 // for at most this many batches and leaves any remainder to the next pass.
 const FUDGE_INSTANT_REPHRASE_PASSES = 3;
@@ -47,6 +58,7 @@ function onOpen() {
     .addItem("Install automatic rephrasing", "fudgeInstallAutomation")
     .addItem("Test rephrasing", "fudgeTestRephrasing")
     .addItem("Rephrasing status", "fudgeShowStatus")
+    .addItem("Clean up Drive pictures now", "fudgeDriveMaintenanceNow")
     .addToUi();
 }
 
@@ -110,12 +122,14 @@ function fudgeShowStatus() {
     "One-minute queue trigger: " + (state.queueTrigger ? "installed" : "MISSING"),
     "Rephrasing trigger: " + (state.rephraseTrigger ? "installed" : "MISSING"),
     "Edit trigger: " + (state.editTrigger ? "installed" : "MISSING"),
+    "Drive cleanup trigger: " + (state.maintenanceTrigger ? "installed" : "MISSING"),
+    "Last Drive cleanup: " + (state.lastDriveCleanup || "not run yet"),
     "Rows rephrased in the last pass: " + state.lastRephrased,
     "Last rephrasing run: " + (state.lastRunAt || "never"),
     "Last rephrasing error: " + (state.lastError || "none")
   ];
   if (state.triggerError) lines.push("Trigger check failed: " + state.triggerError);
-  if (!state.queueTrigger || !state.rephraseTrigger) lines.push("", "Use Fudge → Install automatic rephrasing to put the missing triggers back.");
+  if (!state.queueTrigger || !state.rephraseTrigger || !state.maintenanceTrigger) lines.push("", "Use Fudge → Install automatic rephrasing to put the missing triggers back.");
   SpreadsheetApp.getUi().alert(lines.join("\n"));
 }
 
@@ -1518,6 +1532,13 @@ function ensureAutomationTriggers_(ss) {
   const queueTriggers = triggers.filter(function (trigger) { return trigger.getHandlerFunction() === "fudgeProcessQueue"; });
   const rephraseTriggers = triggers.filter(function (trigger) { return trigger.getHandlerFunction() === "fudgeRephrasePass"; });
   const rewriteTriggers = triggers.filter(function (trigger) { return trigger.getHandlerFunction() === "fudgeRewriteOnEdit"; });
+  const maintenanceTriggers = triggers.filter(function (trigger) { return trigger.getHandlerFunction() === "fudgeDriveMaintenance"; });
+  maintenanceTriggers.slice(1).forEach(function (trigger) { ScriptApp.deleteTrigger(trigger); });
+  // Hourly, but each run returns at once unless a daily pass is due or one is
+  // still being worked through, so it costs almost no script runtime.
+  if (!maintenanceTriggers.length) {
+    ScriptApp.newTrigger("fudgeDriveMaintenance").timeBased().everyHours(1).create();
+  }
   queueTriggers.slice(1).forEach(function (trigger) { ScriptApp.deleteTrigger(trigger); });
   rephraseTriggers.slice(1).forEach(function (trigger) { ScriptApp.deleteTrigger(trigger); });
   rewriteTriggers.slice(1).forEach(function (trigger) { ScriptApp.deleteTrigger(trigger); });
@@ -1557,7 +1578,7 @@ function writerReadProperty_(key) {
 }
 
 function triggerSnapshot_() {
-  const state = { queueTrigger: false, rephraseTrigger: false, editTrigger: false, triggerError: "" };
+  const state = { queueTrigger: false, rephraseTrigger: false, editTrigger: false, maintenanceTrigger: false, triggerError: "" };
   try {
     const triggers = ScriptApp.getProjectTriggers();
     triggers.forEach(function (trigger) {
@@ -1565,6 +1586,7 @@ function triggerSnapshot_() {
       if (handler === "fudgeProcessQueue") state.queueTrigger = true;
       if (handler === "fudgeRephrasePass") state.rephraseTrigger = true;
       if (handler === "fudgeRewriteOnEdit") state.editTrigger = true;
+      if (handler === "fudgeDriveMaintenance") state.maintenanceTrigger = true;
     });
   } catch (error) {
     // Reading triggers needs a permission the deployment may not hold. Say so
@@ -1589,6 +1611,8 @@ function automationState_() {
     queueTrigger: Boolean(snapshot.queueTrigger),
     rephraseTrigger: Boolean(snapshot.rephraseTrigger),
     editTrigger: Boolean(snapshot.editTrigger),
+    maintenanceTrigger: Boolean(snapshot.maintenanceTrigger),
+    lastDriveCleanup: writerReadProperty_("FUDGE_DRIVE_MAINTENANCE_SUMMARY"),
     triggerError: snapshot.triggerError || "",
     writerConfigured: Boolean(writerReadProperty_("FUDGE_OPENAI_API_KEY")),
     model: writerModel_(),
@@ -2082,6 +2106,7 @@ function processQueue_(sourceSpreadsheet) {
     const links = copyToDrive(queueLinks_(review.row[9]), { id: review.row[0], business: review.row[5], service: review.row[2] });
     if (!links.length) return [];
     review.row[10] = links.join("\n");
+    if (String(review.row[16] || "") === FUDGE_DRIVE_REMOVED_NOTE) review.row[16] = "";
     changedReviews[review.rowNumber] = review.row;
     return links;
   };
@@ -2150,13 +2175,9 @@ function processQueue_(sourceSpreadsheet) {
     filled += 1;
   });
 
-  // Uploads left over in this run copy unused picture reviews to Drive ahead of
-  // time, so the Reviews tab's Google-only rows are converted as well and the
-  // next picture row can be filled straight away.
-  inventory.forEach(function (review) {
-    if (driveBudget <= 0 || queueNormalize_(review.row[11]) !== "unused" || queueMode_(review.row[8]) !== "photo") return;
-    ensureDriveLinks(review);
-  });
+  // Pictures are copied to Drive only when a row is about to use them. Copying
+  // every unused photo review ahead of time is what filled the Drive with
+  // pictures no row ever needed.
 
   Object.keys(changedReviews).forEach(function (rowNumber) {
     reviewsSheet.getRange(Number(rowNumber), 1, 1, FUDGE_TABS.Reviews.length).setValues(safeRows_([changedReviews[rowNumber]]));
@@ -2287,6 +2308,176 @@ function driveFolder_() {
   return folder;
 }
 
+// ---- Drive housekeeping ---------------------------------------------------
+// Pictures behind a Structure row, or behind a review a row has used, are kept
+// and re-saved at web size when larger than FUDGE_SHRINK_ABOVE_BYTES. Anything
+// else in the "Fudge Reviews" folder older than FUDGE_DRIVE_KEEP_DAYS is deleted
+// permanently, and its link is taken out of the Reviews tab so nothing points at
+// a file that is gone. The work runs in short slices and resumes where it
+// stopped, so a large folder never runs into Apps Script's six-minute limit.
+function fudgeDriveMaintenance() {
+  return driveMaintenance_({ force: false });
+}
+
+function fudgeDriveMaintenanceNow() {
+  const result = driveMaintenance_({ force: true });
+  SpreadsheetApp.getUi().alert(result.text);
+}
+
+function driveApi_(method, url, options) {
+  return UrlFetchApp.fetch(url, Object.assign({
+    method: method,
+    muteHttpExceptions: true,
+    headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() }
+  }, options || {}));
+}
+
+function driveFileIdOf_(link) {
+  const text = String(link || "");
+  const match = text.match(/\/file\/d\/([A-Za-z0-9_-]{10,})/) || text.match(/[?&]id=([A-Za-z0-9_-]{10,})/);
+  return match ? match[1] : "";
+}
+
+// Permanently, so the space comes back at once. If Drive refuses, the file goes
+// to the Trash instead, which still takes it out of the folder.
+function deleteDriveFilePermanently_(file) {
+  const response = driveApi_("delete", "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(file.getId()));
+  const code = response.getResponseCode();
+  if (code === 200 || code === 204 || code === 404) return "deleted";
+  file.setTrashed(true);
+  return "trashed";
+}
+
+// Re-saves a picture at web size under the same file ID, so every link to it
+// keeps working. The old full-size revision is removed too, or it would keep
+// holding the space. Returns the bytes saved, or 0 when nothing was changed.
+function shrinkDriveFile_(file) {
+  const id = encodeURIComponent(file.getId());
+  const meta = driveApi_("get", "https://www.googleapis.com/drive/v3/files/" + id + "?fields=thumbnailLink");
+  if (meta.getResponseCode() !== 200) return 0;
+  const thumbnail = String(JSON.parse(meta.getContentText()).thumbnailLink || "");
+  if (!thumbnail) return 0;
+  const size = "=s" + FUDGE_PHOTO_MAX_SIZE;
+  const image = driveApi_("get", /=s\d+$/.test(thumbnail) ? thumbnail.replace(/=s\d+$/, size) : thumbnail + size);
+  if (image.getResponseCode() !== 200) return 0;
+  let blob = image.getBlob();
+  if (!/jpe?g/i.test(blob.getContentType() || "")) blob = blob.getAs(MimeType.JPEG);
+  const bytes = blob.getBytes();
+  const before = file.getSize();
+  // Only worth replacing when it really is smaller.
+  if (!bytes.length || bytes.length >= before * 0.7) return 0;
+  const upload = driveApi_("patch", "https://www.googleapis.com/upload/drive/v3/files/" + id + "?uploadType=media", { contentType: "image/jpeg", payload: bytes });
+  if (upload.getResponseCode() !== 200) return 0;
+  const revisions = driveApi_("get", "https://www.googleapis.com/drive/v3/files/" + id + "/revisions?fields=revisions(id)");
+  if (revisions.getResponseCode() === 200) {
+    (JSON.parse(revisions.getContentText()).revisions || []).slice(0, -1).forEach(function (revision) {
+      driveApi_("delete", "https://www.googleapis.com/drive/v3/files/" + id + "/revisions/" + encodeURIComponent(revision.id));
+    });
+  }
+  return before - bytes.length;
+}
+
+function driveMaintenance_(options) {
+  const properties = PropertiesService.getScriptProperties();
+  const now = Date.now();
+  const token = properties.getProperty("FUDGE_DRIVE_MAINTENANCE_TOKEN") || "";
+  const lastPass = Number(properties.getProperty("FUDGE_DRIVE_MAINTENANCE_AT") || 0);
+  // The hourly trigger only does work once a day, or to finish a pass it started.
+  if (!options.force && !token && now - lastPass < 23 * 60 * 60 * 1000) return { skipped: true, text: "Drive cleanup is not due yet." };
+  const runningSince = Number(properties.getProperty("FUDGE_DRIVE_MAINTENANCE_RUNNING") || 0);
+  if (runningSince && now - runningSince < 10 * 60 * 1000) return { skipped: true, text: "Drive cleanup is already running. Try again in a few minutes." };
+  properties.setProperty("FUDGE_DRIVE_MAINTENANCE_RUNNING", String(now));
+  const stats = { deleted: 0, trashed: 0, shrunk: 0, freed: 0, kept: 0, cleared: 0, error: "" };
+  let finished = false;
+  try {
+    const ss = spreadsheet_();
+    const structure = ss.getSheetByName("Structure");
+    const reviews = ss.getSheetByName("Reviews");
+    const keep = {};
+    const keepLinks = function (value) {
+      queueLinks_(value).forEach(function (link) { const id = driveFileIdOf_(link); if (id) keep[id] = true; });
+    };
+    if (structure && structure.getLastRow() > 1) {
+      structure.getRange(2, 6, structure.getLastRow() - 1, 1).getDisplayValues().forEach(function (row) { keepLinks(row[0]); });
+    }
+    if (reviews && reviews.getLastRow() > 1) {
+      reviews.getRange(2, 1, reviews.getLastRow() - 1, 12).getDisplayValues().forEach(function (row) {
+        if (queueNormalize_(row[11]) === "used") keepLinks(row[10]);
+      });
+    }
+    const files = token ? DriveApp.continueFileIterator(token) : driveFolder_().getFiles();
+    const cutoff = now - FUDGE_DRIVE_KEEP_DAYS * 24 * 60 * 60 * 1000;
+    const removed = {};
+    while (files.hasNext() && Date.now() - now < 4 * 60 * 1000) {
+      const file = files.next();
+      try {
+        const id = file.getId();
+        const size = file.getSize();
+        if (keep[id] || file.getDateCreated().getTime() > cutoff) {
+          stats.kept += 1;
+          if (size > FUDGE_SHRINK_ABOVE_BYTES) {
+            const saved = shrinkDriveFile_(file);
+            if (saved) { stats.shrunk += 1; stats.freed += saved; }
+          }
+          continue;
+        }
+        if (deleteDriveFilePermanently_(file) === "deleted") { stats.deleted += 1; stats.freed += size; }
+        else stats.trashed += 1;
+        removed[id] = true;
+      } catch (error) {
+        stats.error = String(error && error.message || error).slice(0, 200);
+      }
+    }
+    finished = !files.hasNext();
+    if (finished) {
+      properties.deleteProperty("FUDGE_DRIVE_MAINTENANCE_TOKEN");
+      properties.setProperty("FUDGE_DRIVE_MAINTENANCE_AT", String(Date.now()));
+    } else {
+      properties.setProperty("FUDGE_DRIVE_MAINTENANCE_TOKEN", files.getContinuationToken());
+    }
+    if (reviews && Object.keys(removed).length) stats.cleared = clearRemovedDriveLinks_(reviews, removed);
+  } catch (error) {
+    stats.error = String(error && error.message || error).slice(0, 200);
+  } finally {
+    properties.deleteProperty("FUDGE_DRIVE_MAINTENANCE_RUNNING");
+  }
+  const megabytes = Math.round(stats.freed / (1024 * 1024));
+  const text = "Drive cleanup " + (finished ? "finished" : "will continue within the hour") + ": "
+    + stats.deleted + " old unused picture(s) deleted permanently"
+    + (stats.trashed ? ", " + stats.trashed + " moved to Trash" : "")
+    + ", " + stats.shrunk + " picture(s) shrunk to web size, about " + megabytes + " MB freed."
+    + (stats.error ? " Last problem: " + stats.error : "");
+  writerSaveProperties_({ FUDGE_DRIVE_MAINTENANCE_SUMMARY: new Date().toISOString() + " " + text });
+  return Object.assign({ ok: true, finished: finished, text: text }, stats);
+}
+
+// Takes deleted files' links out of the Reviews tab, so no review claims a Drive
+// copy that is gone. Fudge copies the pictures again if a row later picks it.
+function clearRemovedDriveLinks_(reviews, removed) {
+  return withLock_(function () {
+    const last = reviews.getLastRow();
+    if (last < 2) return 0;
+    const linkRange = reviews.getRange(2, 11, last - 1, 1);
+    const noteRange = reviews.getRange(2, 17, last - 1, 1);
+    const links = linkRange.getDisplayValues();
+    const notes = noteRange.getDisplayValues();
+    let cleared = 0;
+    links.forEach(function (row, index) {
+      const current = queueLinks_(row[0]);
+      if (!current.some(function (link) { return removed[driveFileIdOf_(link)]; })) return;
+      const rest = current.filter(function (link) { return !removed[driveFileIdOf_(link)]; });
+      row[0] = rest.join("\n");
+      if (!rest.length && !notes[index][0]) notes[index][0] = FUDGE_DRIVE_REMOVED_NOTE;
+      cleared += 1;
+    });
+    if (!cleared) return 0;
+    linkRange.setValues(safeRows_(links));
+    noteRange.setValues(safeRows_(notes));
+    linkifyWrittenRange_(reviews, 2, last - 1, 11, 1);
+    return cleared;
+  });
+}
+
 function safeName_(value) {
   return String(value || "review").replace(/[^a-z0-9 _.-]+/gi, "").trim().slice(0, 80) || "review";
 }
@@ -2297,10 +2488,20 @@ function jpegPhotoUrl_(url) {
   if (!match) return text;
   // Encoding flags belong to the path, before a query/token. Remove WebP/AVIF
   // flags instead of sending contradictory rw-rj options to Google's server.
+  // Any size asked for is capped at web size; "s0" (the full original) is what
+  // filled the Drive.
+  const webSize = "s" + FUDGE_PHOTO_MAX_SIZE;
+  const capped = function (options) {
+    const parts = options.split("-").filter(function (option) { return option && !/^(?:rw|ra|rj)$/i.test(option); });
+    const tooBig = parts.some(function (option) {
+      const size = option.match(/^[swh](\d+)$/i);
+      return size && (Number(size[1]) === 0 || Number(size[1]) > FUDGE_PHOTO_MAX_SIZE);
+    });
+    return !parts.length || tooBig ? webSize : parts.join("-");
+  };
   const path = /=[^/=]*$/.test(match[2]) ? match[2].replace(/=([^/=]*)$/, function (_match, options) {
-    const size = options.split("-").filter(function (option) { return option && !/^(?:rw|ra|rj)$/i.test(option); }).join("-") || "s0";
-    return "=" + size + "-rj";
-  }) : match[2] + "=s0-rj";
+    return "=" + capped(options) + "-rj";
+  }) : match[2] + "=" + webSize + "-rj";
   return match[1] + path + (match[3] || "");
 }
 
